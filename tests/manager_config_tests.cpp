@@ -1,4 +1,5 @@
 #include "manager.h"
+#include "revisions.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -628,6 +629,88 @@ int main(int argc, char** argv) {
 	}
 	if (!Check(freshJson.value("steamWorkspaces").toArray().isEmpty(), "default has empty Steam workspaces")) {
 		return 1;
+	}
+
+	// Phase 2: Complete hardlinked snapshots, revision.json metadata, labeling, and historical Analyze.
+	{
+		const QString snapSrc = temp.filePath("snap-src");
+		const QString snapOut = temp.filePath("snap-out");
+		const QString relClient = "bin/client.dll";
+		const QString relEngine = "bin/engine.dll";
+		if (!Check(WriteFile(QDir(snapSrc).filePath(relClient), "client-v2") &&
+					   WriteFile(QDir(snapSrc).filePath(relEngine), "engine-v1") &&
+					   WriteFile(QDir(snapOut).filePath(relClient), "client-v1") &&
+					   WriteFile(QDir(snapOut).filePath(relEngine), "engine-v1") &&
+					   WriteFile(QDir(snapOut).filePath(relEngine + ".i64"), "engine-db"),
+				   "Phase 2 snapshot fixtures")) {
+			return 1;
+		}
+		const QString snapCfgPath = temp.filePath("snap-config.json");
+		QJsonObject snapCfg{
+			{"schemaVersion", 2},
+			{"ida", QJsonObject{{"gui", ""}, {"text", fakeAnalyzer}}},
+			{"logDir", temp.filePath("snap-logs")},
+			{"workspaces", QJsonArray{QJsonObject{
+							   {"tag", "game"},
+							   {"source", snapSrc},
+							   {"output", snapOut},
+							   {"color", "#BFE3FF"},
+							   {"files", QJsonArray{relClient, relEngine}},
+						   }}},
+			{"steamWorkspaces", QJsonArray{}},
+			{"extraLibs", QJsonArray{}},
+		};
+		if (!Check(WriteFile(snapCfgPath, QJsonDocument(snapCfg).toJson()), "Phase 2 config fixture")) {
+			return 1;
+		}
+		Manager snapMgr;
+		if (!Check(snapMgr.LoadConfig(snapCfgPath, &error), qPrintable(error))) {
+			return 1;
+		}
+		// Replace only client.dll -> archived snapshot must still carry engine.dll + engine.dll.i64 + revision.json.
+		const QJsonObject snapResult = snapMgr.SnapshotWorkspaceSync("game", "Patch 2.0", false);
+		if (!Check(snapResult.value("ok").toBool() && snapResult.value("updated").toBool(), "SnapshotWorkspaceSync updates changed modules")) {
+			return 1;
+		}
+		const QString archivedRev = snapResult.value("archived_revision").toString();
+		const QString archivedRoot = QDir(snapOut).filePath("revisions/" + archivedRev);
+		if (!Check(!archivedRev.isEmpty() && ReadFile(QDir(archivedRoot).filePath(relClient)) == QByteArray("client-v1") &&
+					   ReadFile(QDir(archivedRoot).filePath(relEngine)) == QByteArray("engine-v1") &&
+					   ReadFile(QDir(archivedRoot).filePath(relEngine + ".i64")) == QByteArray("engine-db"),
+				   "complete snapshot preserves unchanged sibling binary and database")) {
+			return 1;
+		}
+		const Revisions::RevisionMeta curMeta = Revisions::LoadMeta(snapOut);
+		if (!Check(curMeta.label == "Patch 2.0" && curMeta.files.value(relClient).changed && !curMeta.files.value(relEngine).changed,
+				   "Current revision.json records label and per-file changed flags")) {
+			return 1;
+		}
+		const QJsonObject labelRes = snapMgr.LabelRevisionSync("game", archivedRev, "Baseline 1.0", "Before winter patch");
+		if (!Check(labelRes.value("ok").toBool() && Revisions::LoadMeta(archivedRoot).label == "Baseline 1.0" &&
+					   Revisions::LoadMeta(archivedRoot).notes == "Before winter patch",
+				   "LabelRevisionSync persists custom label and notes into revision.json")) {
+			return 1;
+		}
+		// Historical revision Analyze: must build .i64 inside the archived revision without touching Current.
+		bool histOk = false;
+		bool histDone = false;
+		QEventLoop histLoop;
+		QObject::connect(&snapMgr, &Manager::AnalyzeFinished, &app, [&](const Target& t, bool ok) {
+			if (t.revision == archivedRev && t.name == "client") {
+				histOk = ok;
+				histDone = true;
+				histLoop.quit();
+			}
+		});
+		snapMgr.Analyze({{"game", "client", archivedRev}}, true);
+		QTimer::singleShot(5000, &histLoop, &QEventLoop::quit);
+		if (!histDone) {
+			histLoop.exec();
+		}
+		if (!Check(histDone && histOk && QFile::exists(QDir(archivedRoot).filePath(relClient + ".i64")),
+				   "historical revision Analyze creates .i64 inside archived snapshot")) {
+			return 1;
+		}
 	}
 
 	qInfo() << "manager config tests passed";

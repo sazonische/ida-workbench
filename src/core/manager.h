@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QVector>
 #include <atomic>
+#include <functional>
 #include <optional>
 
 // Any Steam app works: a workspace names its depot explicitly. Known games also
@@ -44,6 +45,11 @@ struct DepotDownloaderConfig {
 	int timeoutMinutes = 30;
 };
 
+struct WorkbenchMcpConfig {
+	bool enabled = true;
+	int port = 17337;
+};
+
 // A tagged source/output workspace with an explicit file manifest.
 struct Workspace {
 	QString tag;
@@ -74,6 +80,7 @@ struct ConfigView {
 	QString analysisArgs; // optional extra idat switches; empty by default
 	QString configPath;	  // where the loaded config.json lives (info only, not saved)
 	int maxLogMB = 10;	  // trim the shared log's oldest lines; 0 = unlimited
+	WorkbenchMcpConfig workbenchMcp;
 	DepotDownloaderConfig depotDownloader;
 	QVector<Workspace> workspaces;
 	QVector<Workspace> steamWorkspaces;
@@ -147,6 +154,7 @@ struct Readiness {
 };
 
 class McpClient;
+class WorkbenchMcpServer;
 
 class Manager : public QObject {
 	Q_OBJECT
@@ -163,15 +171,25 @@ public:
 	[[nodiscard]] ConfigView View() const;
 	[[nodiscard]] Readiness CurrentReadiness() const { return ComputeReadiness(); } // synchronous, for startup
 	[[nodiscard]] QStringList StoredVersions(const QString& tag) const;
+	[[nodiscard]] QJsonObject LiveStatusSnapshot() const;
+	[[nodiscard]] bool WorkbenchMcpRunning() const;
+	[[nodiscard]] int WorkbenchMcpListeningPort() const;
+	[[nodiscard]] QString WorkbenchMcpEndpoint() const;
+	QJsonObject SnapshotWorkspaceSync(const QString& tag, const QString& label = {}, bool analyzeChanged = false);
+	QJsonObject LabelRevisionSync(const QString& tag, const QString& revision, const QString& label, const QString& notes);
 
 public slots:
 	void Refresh();
+	void SyncWorkbenchMcp();
+	void SetWorkbenchMcpEnabled(bool enabled);
 	void OpenIda(const Target& target);
 	void Start(const QVector<Target>& targets);
 	void Stop(const QVector<Target>& targets);
 	void Analyze(const QVector<Target>& targets, bool force);
 	void StopOperations(const QVector<Target>& targets);
 	void Replace(const QVector<Target>& targets); // pull fresh binary from live source
+	void SnapshotWorkspace(const QString& tag, const QString& label = {}, bool analyzeChanged = false);
+	void LabelRevision(const QString& tag, const QString& revision, const QString& label, const QString& notes);
 	void UpdateDepot(const QStringList& tags, const QString& manifest, const QString& username = {}, const QString& password = {}, const QString& authCode = {}, bool rememberSession = false);
 	void SetStoredVersion(const QString& tag, const QString& version);
 	// Ask GitHub for the newest release. Emits UpdateAvailable only when it is newer than
@@ -192,6 +210,7 @@ signals:
 	void ConfigSaveFinished(bool ok, const QString& message);
 	void UpdateAvailable(const QString& version, const QString& releaseUrl);
 	void ReadinessChanged(const Readiness& r);
+	void WorkbenchMcpStateChanged(bool enabled, bool running, int port, const QString& error);
 
 private:
 	Readiness ComputeReadiness() const;
@@ -202,6 +221,7 @@ private:
 	QString _logDir;
 	QString _analysisArgs;
 	int _maxLogMB = 10;
+	WorkbenchMcpConfig _workbenchMcpCfg;
 	DepotDownloaderConfig _depotDownloader;
 	QString _scriptDir;
 
@@ -236,9 +256,10 @@ private:
 	void PollDatabases();
 	void EnsureMcp();
 	void OpenDatabase(const Target& target, bool gui);
-	void ReleaseDatabase(const QString& path);
+	void ReleaseDatabase(const QString& path, std::function<void(bool finalLease)> afterRelease = {});
 	QString AnalyzePy() const;
 	McpClient* _mcp = nullptr;
+	WorkbenchMcpServer* _workbenchMcp = nullptr;
 	QHash<QString, QJsonObject> _databases;
 	QHash<QString, QString> _leases;
 	QSet<QString> _opening;

@@ -33,23 +33,23 @@ namespace {
 	}
 
 	QColor ChipColor(const QString& text) {
-		if (text == "Ready" || text == "in sync") {
+		if (text == "Ready" || text == "in sync" || text == "unchanged") {
 			return Pal::CHIP_GREEN_FG;
 		}
-		if (text == "Update available" || text == "Open in IDA") {
+		if (text == "Update available" || text == "Open in IDA" || text == "added") {
 			return Pal::CHIP_BLUE_FG;
 		}
 		if (text == "Not analyzed" || text == "Re-analyze" || text == "changed") {
 			return Pal::CHIP_AMBER_FG;
 		}
-		return Pal::CHIP_GREY_FG; // No binary / source missing
+		return Pal::CHIP_GREY_FG; // No binary / source missing / removed / missing
 	}
 
 	QColor ChipBg(const QString& text) {
-		if (text == "Ready" || text == "in sync") {
+		if (text == "Ready" || text == "in sync" || text == "unchanged") {
 			return Pal::CHIP_GREEN_BG;
 		}
-		if (text == "Update available" || text == "Open in IDA") {
+		if (text == "Update available" || text == "Open in IDA" || text == "added") {
 			return Pal::CHIP_BLUE_BG;
 		}
 		if (text == "Not analyzed" || text == "Re-analyze" || text == "changed") {
@@ -139,7 +139,7 @@ void ChipDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, 
 	const QRect content = ContentRect(option, index);
 	const int pillHeight = qMin(content.height() - 10, 24);
 
-	if (text == "ATTACHED" || text == "SHARED" || text == "closed") {
+	if (text == "attached" || text == "shared" || text == "closed") {
 		// outlined pill with a leading status dot
 		const bool isUp = (text != "closed");
 		const int textWidth = fontMetrics.horizontalAdvance(text);
@@ -175,7 +175,7 @@ void ChipDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, 
 	} else {
 		// filled semantic chip (Status / Δ)
 		// Sync-column chips are compact (no icon); real status chips carry an icon.
-		const bool statusChip = text != "in sync" && text != "changed" && text != "source missing";
+		const bool statusChip = text != "in sync" && text != "unchanged" && text != "changed" && text != "added" && text != "removed" && text != "missing" && text != "source missing";
 		QString iconName;
 		if (text == "Ready") {
 			iconName = "check_circle";

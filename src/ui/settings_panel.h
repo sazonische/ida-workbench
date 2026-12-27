@@ -5,6 +5,7 @@
 class QLineEdit;
 class QTableWidget;
 class QListWidget;
+class QCheckBox;
 
 // Inline settings view (embedded in the main window's stacked area, not a dialog).
 class SettingsPanel : public QWidget {
@@ -32,6 +33,8 @@ private:
 	void AddExtraFile();
 
 	QLineEdit* _uvx = nullptr;
+	QCheckBox* _workbenchMcpEnabled = nullptr;
+	QLineEdit* _workbenchMcpPort = nullptr;
 	QLineEdit* _gui = nullptr;
 	QLineEdit* _text = nullptr;
 	QLineEdit* _logDir = nullptr;

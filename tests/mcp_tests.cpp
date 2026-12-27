@@ -128,6 +128,66 @@ int main(int argc, char** argv) {
 	manager.Start({{"pending", "pending"}});
 	manager.Stop({{"pending", "pending"}});
 	if (!Check(Wait([&] { return rows.size() == 2 && !rows[1].cells[1].opening && !rows[1].cells[1].owned; }), "release during a pending open does not orphan a lease")) { return 1; }
+
+	// Auto-release Workbench's own headless lease before Replace (both exclusive and shared cases).
+	{
+		const QString wsSrc = directory.filePath("ws-src");
+		const QString wsOut = directory.filePath("ws-out");
+		QDir().mkpath(wsSrc);
+		QDir().mkpath(wsOut);
+		Write(wsSrc + "/exclusive.dll", "exclusive-v2");
+		Write(wsOut + "/exclusive.dll", "exclusive-v1");
+		Write(wsOut + "/exclusive.dll.i64", "exclusive-db");
+		Write(wsSrc + "/shared_mod.dll", "shared-v2");
+		Write(wsOut + "/shared_mod.dll", "shared-v1");
+		Write(wsOut + "/shared_mod.dll.i64", "shared-db");
+		QJsonObject wsRoot{
+			{"schemaVersion", 2},
+			{"ida", QJsonObject{{"gui", executable}, {"text", executable}}},
+			{"mcp", QJsonObject{{"executable", executable}}},
+			{"workbenchMcp", QJsonObject{{"enabled", false}, {"port", 0}}},
+			{"logDir", directory.path()},
+			{"workspaces", QJsonArray{QJsonObject{
+							   {"tag", "app"},
+							   {"source", wsSrc},
+							   {"output", wsOut},
+							   {"color", "#BFE3FF"},
+							   {"files", QJsonArray{"exclusive.dll", "shared_mod.dll"}},
+						   }}},
+		};
+		const QString wsCfgPath = directory.filePath("ws-config.json");
+		Write(wsCfgPath, QJsonDocument(wsRoot).toJson());
+		Manager wsMgr;
+		QString wsErr;
+		if (!Check(wsMgr.LoadConfig(wsCfgPath, &wsErr), qPrintable(wsErr))) { return 1; }
+		QVector<LibRow> wsRows;
+		QObject::connect(&wsMgr, &Manager::StatusReady, &app, [&](const QVector<LibRow>& r) { wsRows = r; });
+		auto isOwned = [&](const QString& mod) {
+			for (const auto& r : wsRows) {
+				if (r.name == mod) { return r.cells[0].owned; }
+			}
+			return false;
+		};
+		wsMgr.Start({{"app", "exclusive"}, {"app", "shared_mod"}});
+		if (!Check(Wait([&] { return isOwned("exclusive") && isOwned("shared_mod"); }), "both workspace modules attached")) { return 1; }
+
+		// Exclusive lease -> Replace saves, releases, and replaces automatically.
+		wsMgr.Replace({{"app", "exclusive"}});
+		auto readBytes = [](const QString& p) {
+			QFile f(p);
+			return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+		};
+		if (!Check(Wait([&] { return !isOwned("exclusive") && readBytes(wsOut + "/exclusive.dll") == "exclusive-v2"; }),
+				   "Replace auto-releases exclusive Workbench lease and updates binary")) {
+			return 1;
+		}
+
+		// Shared lease (fake-mcp returns final_lease=false for *shared*) -> releases Workbench lease, skips overwriting.
+		wsMgr.Replace({{"app", "shared_mod"}});
+		if (!Check(Wait([&] { return !isOwned("shared_mod"); }), "Replace releases Workbench lease on shared module")) { return 1; }
+		if (!Check(readBytes(wsOut + "/shared_mod.dll") == "shared-v1", "shared module still held by another client is not overwritten")) { return 1; }
+	}
+
 	std::puts("MCP transport and database lease tests passed");
 	return 0;
 }

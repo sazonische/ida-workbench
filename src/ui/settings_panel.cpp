@@ -4,6 +4,7 @@
 #include "palette.h"
 #include "ui_util.h"
 #include "version.h"
+#include "workbench_mcp.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -165,6 +166,10 @@ SettingsPanel::SettingsPanel(const ConfigView& v, QWidget* parent) :
 	setObjectName("appSurface");
 	_configPath = v.configPath; // info only — the file location is not editable
 	_uvx = new QLineEdit(v.uvx);
+	_workbenchMcpEnabled = new QCheckBox("Enable built-in Workbench MCP server (recommended, on by default)");
+	_workbenchMcpEnabled->setChecked(v.workbenchMcp.enabled);
+	_workbenchMcpPort = new QLineEdit(QString::number(v.workbenchMcp.port > 0 ? v.workbenchMcp.port : WorkbenchMcpServer::DEFAULT_PORT));
+	_workbenchMcpPort->setValidator(new QIntValidator(1024, 65535, _workbenchMcpPort));
 	_gui = new QLineEdit(v.idaGui);
 	_text = new QLineEdit(v.idaText);
 	_logDir = new QLineEdit(v.logDir);
@@ -232,6 +237,28 @@ SettingsPanel::SettingsPanel(const ConfigView& v, QWidget* parent) :
 	srvLay->addWidget(Ui::Hint(QString("Workbench and your agents each launch the official server automatically. "
 									   "IDA Nexus shares open databases between them. Install the GUI plugin once with: %1")
 								   .arg(McpClient::PLUGIN_INSTALL_COMMAND)));
+
+	srvLay->addSpacing(8);
+	srvLay->addWidget(SectionHeader("hub", "Built-in Workbench MCP", "— local Streamable HTTP catalog for AI agents"));
+	auto* wbMcpRow = new QHBoxLayout;
+	wbMcpRow->setSpacing(12);
+	wbMcpRow->addWidget(_workbenchMcpEnabled, 1);
+	auto* portField = OutlinedField("Port (localhost)", _workbenchMcpPort);
+	portField->setFixedWidth(160);
+	wbMcpRow->addWidget(portField);
+	srvLay->addLayout(wbMcpRow);
+	auto* wbMcpHint = Ui::Hint(QString());
+	wbMcpHint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	auto updateWbHint = [this, wbMcpHint] {
+		bool ok = false;
+		const int p = _workbenchMcpPort->text().trimmed().toInt(&ok);
+		const int effective = (ok && p >= 1024 && p <= 65535) ? p : WorkbenchMcpServer::DEFAULT_PORT;
+		wbMcpHint->setText(QString("Endpoint: %1 — exposes workspaces, managed .i64 paths, revisions, diffs and snapshots directly from the running Workbench. You can also toggle it directly from the main toolbar.")
+							   .arg(WorkbenchMcpServer::UrlForPort(effective)));
+	};
+	connect(_workbenchMcpPort, &QLineEdit::textChanged, this, [updateWbHint](const QString&) { updateWbHint(); });
+	updateWbHint();
+	srvLay->addWidget(wbMcpHint);
 
 	// Card 3: Folder Workspaces
 	auto* dirBox = new QGroupBox();
@@ -842,6 +869,12 @@ void SettingsPanel::AddExtraFile() {
 ConfigView SettingsPanel::Values() const {
 	ConfigView view;
 	view.uvx = _uvx->text().trimmed();
+	view.workbenchMcp.enabled = _workbenchMcpEnabled->isChecked();
+	{
+		bool ok = false;
+		const int port = _workbenchMcpPort->text().trimmed().toInt(&ok);
+		view.workbenchMcp.port = (ok && port >= 1024 && port <= 65535) ? port : WorkbenchMcpServer::DEFAULT_PORT;
+	}
 	view.idaGui = _gui->text().trimmed();
 	view.idaText = _text->text().trimmed();
 	view.logDir = _logDir->text().trimmed();

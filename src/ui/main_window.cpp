@@ -4,9 +4,11 @@
 #include "mcp_client.h"
 #include "palette.h"
 #include "paths.h"
+#include "revisions.h"
 #include "settings_panel.h"
 #include "ui_util.h"
 #include "version.h"
+#include "workbench_mcp.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -230,19 +232,23 @@ namespace {
 	class CodeHighlighter final : public QSyntaxHighlighter {
 	public:
 		enum Mode { Json,
-					Toml };
+					Toml,
+					Markdown };
 		CodeHighlighter(QTextDocument* doc, Mode mode) :
 			QSyntaxHighlighter(doc), _mode(mode) {}
 
 	protected:
 		void highlightBlock(const QString& text) override {
-			auto apply = [this, &text](const QString& pattern, const QColor& color) {
+			auto apply = [this, &text](const QString& pattern, const QColor& color, bool bold = false) {
 				const QRegularExpression re(pattern);
 				auto it = re.globalMatch(text);
 				while (it.hasNext()) {
 					const QRegularExpressionMatch m = it.next();
 					QTextCharFormat fmt;
 					fmt.setForeground(color);
+					if (bold) {
+						fmt.setFontWeight(QFont::DemiBold);
+					}
 					setFormat(int(m.capturedStart()), int(m.capturedLength()), fmt);
 				}
 			};
@@ -250,6 +256,12 @@ namespace {
 			const QColor key("#8250DF");
 			const QColor str("#0B57D0");
 			const QColor url("#0B7B83");
+			if (_mode == Markdown) {
+				apply("^#+\\s+.*$", QColor("#4F378A"), true);
+				apply("`[^`]+`", QColor("#1F5729"));
+				apply("^\\d+\\.", str, true);
+				return;
+			}
 			if (_mode == Json) {
 				apply("[{}\\[\\],:]", punct);
 				apply("\"[^\"]*\"", str);		   // strings (values first)
@@ -340,29 +352,6 @@ static QString FormatMegabytes(qint64 n) {
 }
 static QString RowKey(const QString& name, const QString& tag) { return name + "\t" + tag; }
 static QString TargetKey(const Target& target) { return target.tag + "\t" + target.name + "\t" + target.revision; }
-// A revision directory is stamped "yyyy-MM-dd_HH-mm-ss-zzz" (see Manager::Replace).
-// Show it as a readable local timestamp in the dropdown while the item DATA keeps
-// the raw directory name (the on-disk key). Unparseable names fall back to raw.
-static QString PrettyRevision(const QString& revision) {
-	const QDateTime dt = QDateTime::fromString(revision, "yyyy-MM-dd_HH-mm-ss-zzz");
-	return dt.isValid() ? dt.toString("d MMM yyyy · HH:mm:ss") : revision;
-}
-// `versionFile` is the game's steam.inf inside each ManifestID; depots without one show the bare ID.
-static QString PrettyManifest(const QString& output, const QString& manifest, const QString& versionFile) {
-	QString patch;
-	QString server;
-	if (!versionFile.isEmpty()) {
-		ReadSteamVersions(QDir(output).filePath(manifest + "/" + versionFile), &patch, &server);
-	}
-	QStringList parts{manifest};
-	if (!patch.isEmpty()) {
-		parts << "Patch " + patch;
-	}
-	if (!server.isEmpty()) {
-		parts << "Server " + server;
-	}
-	return parts.join(QStringLiteral(" \u00b7 "));
-}
 // Live elapsed time for the Analyzing… / Opening… cell: m:ss (mm:ss past ten minutes).
 static QString FormatElapsed(qint64 ms) {
 	const qint64 s = ms / 1000;
@@ -522,7 +511,9 @@ MainWindow::MainWindow(QWidget* parent) :
 	_deleteBtn = Ui::RoundIconButton("delete", "Delete from workbench (files on disk are kept)", Pal::ERROR_COLOR, Pal::ERROR_COLOR);
 	_deleteBtn->setEnabled(false); // enabled only when a stopped row is selected (UpdateActionButtons)
 	// "Connect agents" is connection info, not a table action — it sits apart on the
-	// right, the way database dashboards place their Connect button.
+	// right, the way database dashboards place their Connect button. Next to it sits
+	// a direct ON/OFF toggle for the built-in Workbench MCP HTTP server.
+	_workbenchMcpBtn = Ui::IconButton("hub", "Workbench MCP", "outlined");
 	_mcpBtn = Ui::IconButton("dns", "Connect", "outlined");
 
 	auto* actions = new QHBoxLayout;
@@ -540,6 +531,7 @@ MainWindow::MainWindow(QWidget* parent) :
 	actions->addWidget(_addBinBtn);
 	actions->addWidget(_deleteBtn);
 	actions->addStretch();
+	actions->addWidget(_workbenchMcpBtn);
 	actions->addWidget(_mcpBtn);
 
 	_table = new OverlayTableWidget(0, COL_COUNT);
@@ -643,6 +635,14 @@ MainWindow::MainWindow(QWidget* parent) :
 	_tagCombo->setToolTip("Workspace shown in the table");
 	auto* tagsField = Ui::ComboField("Workspace", _tagCombo);
 	tagsField->setFixedWidth(250);
+	auto* compareCombo = Ui::ComboBox();
+	_compareCombo = compareCombo;
+	_compareCombo->setIconSize(QSize(18, 18));
+	_compareCombo->setToolTip("Compare the visible revision against live source or another stored revision");
+	auto* compareField = Ui::ComboField("Compare", compareCombo);
+	_compareField = compareField;
+	compareField->setFixedWidth(220);
+
 	auto* versionCombo = Ui::ComboBox();
 	_versionCombo = versionCombo;
 	_versionCombo->setIconSize(QSize(18, 18));
@@ -650,13 +650,18 @@ MainWindow::MainWindow(QWidget* parent) :
 	auto* versionField = Ui::ComboField("Revision", versionCombo);
 	_versionField = versionField;
 	versionField->setFixedWidth(250);
+
+	_labelRevBtn = Ui::RoundIconButton("note_add", "Label or annotate this revision", Pal::ON_SURFACE_VARIANT, Pal::ON_SURFACE_VARIANT, 38, 18);
+
 	_tabsRow = new QWidget;
 	auto* tabsLayout = new QHBoxLayout(_tabsRow);
 	tabsLayout->setContentsMargins(0, 0, 0, 0);
 	tabsLayout->setSpacing(10);
 	tabsLayout->addWidget(tagsField);
 	tabsLayout->addStretch();
+	tabsLayout->addWidget(compareField);
 	tabsLayout->addWidget(versionField);
+	tabsLayout->addWidget(_labelRevBtn, 0, Qt::AlignVCenter);
 	_tabsRow->setVisible(false);
 
 	_mainPage = new QWidget;
@@ -771,6 +776,7 @@ MainWindow::MainWindow(QWidget* parent) :
 		}
 	});
 	connect(_mgr, &Manager::ReadinessChanged, this, &MainWindow::OnReadiness);
+	connect(_mgr, &Manager::WorkbenchMcpStateChanged, this, &MainWindow::OnWorkbenchMcpState);
 	connect(_mgr, &Manager::AnalyzeStarted, this, &MainWindow::OnAnalyzeStarted);
 	connect(_mgr, &Manager::AnalyzeFinished, this, &MainWindow::OnAnalyzeFinished);
 	connect(_mgr, &Manager::OperationChanged, this, &MainWindow::OnOperationChanged);
@@ -833,11 +839,15 @@ MainWindow::MainWindow(QWidget* parent) :
 	connect(this, &MainWindow::RequestAnalyze, _mgr, &Manager::Analyze);
 	connect(this, &MainWindow::RequestStopOperations, _mgr, &Manager::StopOperations);
 	connect(this, &MainWindow::RequestReplace, _mgr, &Manager::Replace);
+	connect(this, &MainWindow::RequestSnapshotWorkspace, _mgr, &Manager::SnapshotWorkspace);
+	connect(this, &MainWindow::RequestLabelRevision, _mgr, &Manager::LabelRevision);
 	connect(this, &MainWindow::RequestDepotUpdate, _mgr, &Manager::UpdateDepot);
 	connect(this, &MainWindow::RequestSaveConfig, _mgr, &Manager::SaveConfig);
 	connect(this, &MainWindow::RequestImportConfig, _mgr, &Manager::ImportConfig);
 	connect(this, &MainWindow::RequestStoredVersion, _mgr, &Manager::SetStoredVersion);
+	connect(this, &MainWindow::RequestSetWorkbenchMcpEnabled, _mgr, &Manager::SetWorkbenchMcpEnabled);
 	connect(this, &MainWindow::RequestUpdateCheck, _mgr, &Manager::CheckForUpdate);
+	connect(_thread, &QThread::started, _mgr, &Manager::SyncWorkbenchMcp);
 
 	connect(_refreshBtn, &QPushButton::clicked, this, [this]() {
 		if (_busy || _refreshPending) {
@@ -854,7 +864,14 @@ MainWindow::MainWindow(QWidget* parent) :
 	connect(_replaceBtn, &QPushButton::clicked, this, &MainWindow::DoReplace);
 	connect(_depotBtn, &QPushButton::clicked, this, &MainWindow::DoDepotUpdate);
 	connect(_addBinBtn, &QPushButton::clicked, this, &MainWindow::AddBinary);
+	connect(_workbenchMcpBtn, &QPushButton::clicked, this, [this] {
+		if (_busy) {
+			return;
+		}
+		emit RequestSetWorkbenchMcpEnabled(!_workbenchMcpEnabled);
+	});
 	connect(_mcpBtn, &QPushButton::clicked, this, &MainWindow::ShowMcpData);
+	OnWorkbenchMcpState(_cfg.workbenchMcp.enabled, false, _cfg.workbenchMcp.port, {});
 	connect(_deleteBtn, &QPushButton::clicked, this, &MainWindow::DoDelete);
 	connect(_settingsBtn, &QPushButton::clicked, this, &MainWindow::OpenSettings);
 	connect(_listBtn, &QPushButton::clicked, this, [this] { SetView(0); });
@@ -868,8 +885,18 @@ MainWindow::MainWindow(QWidget* parent) :
 		const QString version = _versionCombo->currentData().toString();
 		_versionByTag[tag] = version;
 		emit RequestStoredVersion(tag, version);
+		UpdateCompareColumn();
 		UpdateActionButtons();
 	});
+	connect(_compareCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+		if (_view != 1 || _compareCombo->signalsBlocked() || !_tagCombo->count()) {
+			return;
+		}
+		const QString tag = _tagCombo->currentData().toString();
+		_compareByTag[tag] = _compareCombo->currentData().toString();
+		UpdateCompareColumn();
+	});
+	connect(_labelRevBtn, &QPushButton::clicked, this, &MainWindow::EditRevisionLabel);
 
 	_thread->start();
 	QueueRefresh();
@@ -1337,6 +1364,23 @@ void MainWindow::ShowLibraryContextMenu(const QPoint& position) {
 	}
 	addCommand("stop", _stopBtn->text(), _stopBtn, [this] { DoStop(); });
 	menu->addSeparator();
+	{
+		QAction* copyPath = menu->addAction(Ui::Icon("content_copy", Pal::ON_SURFACE_VARIANT, 18), "Copy database path");
+		QObject::connect(copyPath, &QAction::triggered, menu, [this] {
+			const QVector<Workspace> workspaces = AllWorkspaces(_cfg);
+			QStringList paths;
+			for (const Target& target : SelectedTargets()) {
+				if (const auto instance = ResolveInstance(workspaces, _cfg.extraLibs, target)) {
+					paths << QDir::toNativeSeparators(QFileInfo(DatabaseInput(instance->binary)).absoluteFilePath());
+				}
+			}
+			if (!paths.isEmpty()) {
+				QApplication::clipboard()->setText(paths.join('\n'));
+				OnLog(QString("[copy] copied %1 database path(s) to clipboard").arg(paths.size()));
+			}
+		});
+	}
+	menu->addSeparator();
 	addCommand("delete", "Delete from workbench", _deleteBtn, [this] { DoDelete(); });
 	menu->exec(_table->viewport()->mapToGlobal(position));
 	menu->deleteLater();
@@ -1404,6 +1448,7 @@ void MainWindow::ApplyFilter() {
 		for (int i = 0; i < _table->rowCount(); ++i) {
 			_table->setRowHidden(i, false);
 		}
+		UpdateCompareColumn();
 		UpdateActionButtons();
 		return;
 	}
@@ -1426,22 +1471,39 @@ void MainWindow::UpdateVersionSelector() {
 		_versionCombo->addItem("No workspace", QString());
 		_versionCombo->setEnabled(false);
 		_versionCombo->blockSignals(false);
+		if (_compareCombo) {
+			_compareCombo->blockSignals(true);
+			_compareCombo->clear();
+			_compareCombo->addItem("Off", QStringLiteral("__source__"));
+			_compareCombo->setEnabled(false);
+			_compareCombo->blockSignals(false);
+		}
+		if (_labelRevBtn) {
+			_labelRevBtn->setEnabled(false);
+		}
 		return;
 	}
-	_versionCombo->setEnabled(!_busy);
 	const QString tag = _tagCombo->currentData().toString();
-	QString output;
-	bool steam = false;
-	QString currentManifest;
-	QString versionFile;
-	for (const Workspace& workspace : AllWorkspaces(_cfg)) {
+	const Workspace* activeWs = nullptr;
+	const QVector<Workspace> allWs = AllWorkspaces(_cfg);
+	for (const Workspace& workspace : allWs) {
 		if (workspace.tag == tag) {
-			output = workspace.output;
-			steam = workspace.depot.enabled;
-			currentManifest = workspace.depot.manifest;
-			versionFile = steam ? DepotLayoutFor(workspace.depot).versionFile : QString();
+			activeWs = &workspace;
 			break;
 		}
+	}
+	const bool isWorkspace = activeWs != nullptr;
+	const bool steam = isWorkspace && activeWs->depot.enabled;
+	const QString output = isWorkspace ? activeWs->output : QString();
+	const QString currentManifest = steam ? activeWs->depot.manifest : QString();
+	const QString versionFile = steam ? DepotLayoutFor(activeWs->depot).versionFile : QString();
+
+	_versionCombo->setEnabled(!_busy && isWorkspace);
+	if (_compareCombo) {
+		_compareCombo->setEnabled(!_busy && isWorkspace);
+	}
+	if (_labelRevBtn) {
+		_labelRevBtn->setEnabled(!_busy && isWorkspace);
 	}
 	if (_versionField) {
 		_versionField->setTitle(steam ? "Manifest" : "Revision");
@@ -1486,32 +1548,23 @@ void MainWindow::UpdateVersionSelector() {
 		QStringList revisions = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::Reversed);
 		wanted += revisions;
 	}
-	// OnStatus polls this every refresh; only rebuild when the revision set actually
-	// changed, so an open dropdown is not torn down (and Replace's new revision shows).
-	QStringList current;
+	QStringList wantedLabels;
+	for (const QString& rev : wanted) {
+		wantedLabels << (isWorkspace ? Revisions::PrettyLabel(*activeWs, rev) : QStringLiteral("Current"));
+	}
+	// OnStatus polls this every refresh; only rebuild when the revision set or labels
+	// actually changed, so an open dropdown is not torn down.
+	QStringList currentIds;
+	QStringList currentLabels;
 	for (int i = 0; i < _versionCombo->count(); ++i) {
-		current << _versionCombo->itemData(i).toString();
+		currentIds << _versionCombo->itemData(i).toString();
+		currentLabels << _versionCombo->itemText(i);
 	}
-	QString currentLabel = "Current";
-	for (const Workspace& workspace : _cfg.steamWorkspaces) {
-		if (workspace.tag == tag && (!workspace.depot.manifest.isEmpty() || !workspace.depot.patchVersion.isEmpty() || !workspace.depot.serverVersion.isEmpty())) {
-			QStringList parts{workspace.depot.manifest.isEmpty() ? "Current" : workspace.depot.manifest};
-			if (!workspace.depot.patchVersion.isEmpty()) {
-				parts << "Patch " + workspace.depot.patchVersion;
-			}
-			if (!workspace.depot.serverVersion.isEmpty()) {
-				parts << "Server " + workspace.depot.serverVersion;
-			}
-			currentLabel = parts.join(QStringLiteral(" \u00b7 "));
-			break;
-		}
-	}
-	if (current != wanted || _versionCombo->itemText(0) != currentLabel) {
+	if (currentIds != wanted || currentLabels != wantedLabels) {
 		_versionCombo->blockSignals(true);
 		_versionCombo->clear();
-		_versionCombo->addItem(currentLabel, QString());
-		for (int i = 1; i < wanted.size(); ++i) {
-			_versionCombo->addItem(steam ? PrettyManifest(output, wanted[i], versionFile) : PrettyRevision(wanted[i]), wanted[i]);
+		for (int i = 0; i < wanted.size(); ++i) {
+			_versionCombo->addItem(wantedLabels[i], wanted[i]);
 		}
 		_versionCombo->blockSignals(false);
 	}
@@ -1520,6 +1573,215 @@ void MainWindow::UpdateVersionSelector() {
 		_versionCombo->blockSignals(true);
 		_versionCombo->setCurrentIndex(index >= 0 ? index : 0);
 		_versionCombo->blockSignals(false);
+	}
+
+	if (_compareCombo) {
+		QStringList cmpIds{QStringLiteral("__source__")};
+		QStringList cmpLabels{steam ? QStringLiteral("Off") : QStringLiteral("Live source")};
+		for (int i = 0; i < wanted.size(); ++i) {
+			cmpIds << (wanted[i].isEmpty() ? QStringLiteral("__current__") : wanted[i]);
+			cmpLabels << wantedLabels[i];
+		}
+		QStringList existingCmpIds;
+		QStringList existingCmpLabels;
+		for (int i = 0; i < _compareCombo->count(); ++i) {
+			existingCmpIds << _compareCombo->itemData(i).toString();
+			existingCmpLabels << _compareCombo->itemText(i);
+		}
+		if (existingCmpIds != cmpIds || existingCmpLabels != cmpLabels) {
+			_compareCombo->blockSignals(true);
+			_compareCombo->clear();
+			for (int i = 0; i < cmpIds.size(); ++i) {
+				_compareCombo->addItem(cmpLabels[i], cmpIds[i]);
+			}
+			_compareCombo->blockSignals(false);
+		}
+		const QString savedCmp = _compareByTag.value(tag, QStringLiteral("__source__"));
+		const int cmpIdx = _compareCombo->findData(savedCmp);
+		if (cmpIdx != _compareCombo->currentIndex()) {
+			_compareCombo->blockSignals(true);
+			_compareCombo->setCurrentIndex(cmpIdx >= 0 ? cmpIdx : 0);
+			_compareCombo->blockSignals(false);
+		}
+	}
+	UpdateCompareColumn();
+}
+
+void MainWindow::UpdateCompareColumn() {
+	if (!_table || !_table->horizontalHeaderItem(COL_DELTA)) {
+		return;
+	}
+	const QString tag = (_view == 1 && _tagCombo && _tagCombo->count() > 0) ? _tagCombo->currentData().toString() : QString();
+	const QString cmpSelection = (_view == 1 && _compareCombo && !tag.isEmpty()) ? _compareCombo->currentData().toString() : QStringLiteral("__source__");
+	if (tag.isEmpty() || cmpSelection.isEmpty() || cmpSelection == "__source__") {
+		_table->horizontalHeaderItem(COL_DELTA)->setText("Sync");
+		return;
+	}
+
+	const QVector<Workspace> allWs = AllWorkspaces(_cfg);
+	const Workspace* ws = nullptr;
+	for (const Workspace& candidate : allWs) {
+		if (candidate.tag == tag) {
+			ws = &candidate;
+			break;
+		}
+	}
+	if (!ws) {
+		_table->horizontalHeaderItem(COL_DELTA)->setText("Sync");
+		return;
+	}
+
+	const QString activeRev = ActiveRevision(tag);
+	const QString baseRev = (cmpSelection == "__current__") ? QString() : cmpSelection;
+	const QString activeLabel = Revisions::PrettyLabel(*ws, activeRev);
+	const QString baseLabel = Revisions::PrettyLabel(*ws, baseRev);
+	_table->horizontalHeaderItem(COL_DELTA)->setText("Diff");
+
+	int diffCount = 0;
+	for (int row = 0; row < _table->rowCount(); ++row) {
+		if (_table->item(row, COL_TAG)->text() != tag) {
+			continue;
+		}
+		const QString module = _table->item(row, COL_MODULE)->text();
+		const auto curInst = ResolveInstance(allWs, _cfg.extraLibs, {tag, module, activeRev});
+		const auto baseInst = ResolveInstance(allWs, _cfg.extraLibs, {tag, module, baseRev});
+		auto* deltaItem = _table->item(row, COL_DELTA);
+		if (!curInst || !baseInst) {
+			deltaItem->setText("—");
+			deltaItem->setToolTip(QString());
+			continue;
+		}
+		const bool curExists = QFile::exists(curInst->binary);
+		const bool baseExists = QFile::exists(baseInst->binary);
+		QString label;
+		QStringList tipLines;
+		tipLines << QString("%1 @ %2").arg(module, tag);
+		tipLines << QString("Viewing: %1").arg(activeLabel);
+		tipLines << QString("Compared to: %1").arg(baseLabel);
+
+		if (!curExists && !baseExists) {
+			label = "missing";
+			tipLines << "Result: binary missing in both revisions.";
+		} else if (curExists && !baseExists) {
+			label = "added";
+			++diffCount;
+			tipLines << QString("Result: present only in %1 (%2).").arg(activeLabel, FormatMegabytes(QFileInfo(curInst->binary).size()));
+		} else if (!curExists && baseExists) {
+			label = "removed";
+			++diffCount;
+			tipLines << QString("Result: missing here; present in %1 (%2).").arg(baseLabel, FormatMegabytes(QFileInfo(baseInst->binary).size()));
+		} else {
+			const QString curHash = Revisions::FileSha256(curInst->binary);
+			const QString baseHash = Revisions::FileSha256(baseInst->binary);
+			const qint64 curSize = QFileInfo(curInst->binary).size();
+			const qint64 baseSize = QFileInfo(baseInst->binary).size();
+			const qint64 deltaBytes = curSize - baseSize;
+			if (curHash == baseHash) {
+				label = "unchanged";
+				tipLines << QString("Result: identical binary (SHA-256 %1…).").arg(curHash.left(12));
+			} else {
+				label = "changed";
+				++diffCount;
+				const QString sign = deltaBytes >= 0 ? "+" : "-";
+				tipLines << QString("Result: binary differs (%1%2)").arg(sign, FormatMegabytes(qAbs(deltaBytes)));
+				tipLines << QString("Viewing SHA-256: %1… (%2)").arg(curHash.left(12), FormatMegabytes(curSize));
+				tipLines << QString("Compare SHA-256: %1… (%2)").arg(baseHash.left(12), FormatMegabytes(baseSize));
+			}
+			const Revisions::PeMetadata curPe = Revisions::ReadPeMetadata(curInst->binary);
+			const Revisions::PeMetadata basePe = Revisions::ReadPeMetadata(baseInst->binary);
+			if (!curPe.fileVersion.isEmpty() || !basePe.fileVersion.isEmpty()) {
+				tipLines << QString("FileVersion: %1 vs %2")
+								.arg(curPe.fileVersion.isEmpty() ? QStringLiteral("—") : curPe.fileVersion,
+									 basePe.fileVersion.isEmpty() ? QStringLiteral("—") : basePe.fileVersion);
+			}
+			if (!curPe.peTimestamp.isEmpty() || !basePe.peTimestamp.isEmpty()) {
+				tipLines << QString("Compile time: %1 vs %2")
+								.arg(curPe.peTimestamp.isEmpty() ? QStringLiteral("—") : curPe.peTimestamp,
+									 basePe.peTimestamp.isEmpty() ? QStringLiteral("—") : basePe.peTimestamp);
+			}
+		}
+		deltaItem->setText(label);
+		deltaItem->setToolTip(tipLines.join('\n'));
+	}
+	if (_statDiffer) {
+		_statDiffer->setText(QString("%1 differ vs compare").arg(diffCount));
+	}
+}
+
+void MainWindow::EditRevisionLabel() {
+	if (_busy || _view != 1 || !_tagCombo || !_tagCombo->count()) {
+		return;
+	}
+	const QString tag = _tagCombo->currentData().toString();
+	const QString revision = ActiveRevision(tag);
+	const QVector<Workspace> allWs = AllWorkspaces(_cfg);
+	const Workspace* ws = nullptr;
+	for (const Workspace& candidate : allWs) {
+		if (candidate.tag == tag) {
+			ws = &candidate;
+			break;
+		}
+	}
+	if (!ws) {
+		return;
+	}
+	const QString revRoot = Revisions::RootPath(*ws, revision);
+	const Revisions::RevisionMeta currentMeta = Revisions::LoadMeta(revRoot);
+
+	QDialog dialog(this);
+	dialog.setWindowTitle("Label revision");
+	dialog.resize(460, 260);
+	auto* root = new QVBoxLayout(&dialog);
+	root->setContentsMargins(20, 20, 20, 20);
+	root->setSpacing(12);
+	root->addWidget(Ui::Hint(QString("Tag: %1 · Revision: %2")
+								 .arg(tag, revision.isEmpty() ? (ws->depot.enabled && !ws->depot.manifest.isEmpty() ? ws->depot.manifest : QStringLiteral("Current")) : revision)));
+	auto* labelEdit = new QLineEdit(currentMeta.label);
+	labelEdit->setPlaceholderText("e.g. v2.4.0 or Pre-update baseline");
+	root->addWidget(Ui::Field("Label", labelEdit));
+	auto* notesEdit = new QPlainTextEdit(currentMeta.notes);
+	notesEdit->setPlaceholderText("Optional notes about changes in this build…");
+	notesEdit->setFixedHeight(84);
+	root->addWidget(Ui::Field("Notes", notesEdit));
+	auto* buttons = new QHBoxLayout;
+	buttons->addStretch();
+	auto* cancelBtn = Ui::Button("Cancel", "text");
+	auto* saveBtn = Ui::Button("Save");
+	buttons->addWidget(cancelBtn);
+	buttons->addWidget(saveBtn);
+	root->addLayout(buttons);
+	connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+	connect(saveBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
+	if (dialog.exec() == QDialog::Accepted) {
+		emit RequestLabelRevision(tag, revision, labelEdit->text(), notesEdit->toPlainText());
+	}
+}
+
+void MainWindow::OnWorkbenchMcpState(bool enabled, bool running, int port, const QString& error) {
+	_workbenchMcpEnabled = enabled;
+	_workbenchMcpRunning = running;
+	_workbenchMcpPort = port > 0 ? port : WorkbenchMcpServer::DEFAULT_PORT;
+	_workbenchMcpError = error;
+	if (!_workbenchMcpBtn) {
+		return;
+	}
+	const QString url = WorkbenchMcpServer::UrlForPort(_workbenchMcpPort);
+	if (running) {
+		_workbenchMcpBtn->setText("MCP · on");
+		_workbenchMcpBtn->setIcon(Ui::Icon("check_circle", Pal::OK_GREEN, 18, true));
+		_workbenchMcpBtn->setToolTip(QString("Built-in Workbench MCP server is running at %1\nClick to turn off.").arg(url));
+	} else if (enabled && !error.isEmpty()) {
+		_workbenchMcpBtn->setText("MCP · error");
+		_workbenchMcpBtn->setIcon(Ui::Icon("close", Pal::ERROR_COLOR, 18));
+		_workbenchMcpBtn->setToolTip(QString("Built-in Workbench MCP failed to listen on %1:\n%2\nClick to turn off, or change the port in Settings.").arg(url, error));
+	} else if (enabled) {
+		_workbenchMcpBtn->setText("MCP · starting");
+		_workbenchMcpBtn->setIcon(Ui::Icon("hub", Pal::PRIMARY, 18));
+		_workbenchMcpBtn->setToolTip(QString("Starting built-in Workbench MCP server at %1…").arg(url));
+	} else {
+		_workbenchMcpBtn->setText("MCP · off");
+		_workbenchMcpBtn->setIcon(Ui::Icon("hub", Pal::ICON_MUTED, 18));
+		_workbenchMcpBtn->setToolTip(QString("Built-in Workbench MCP server is disabled (%1)\nClick to turn on.").arg(url));
 	}
 }
 
@@ -1558,7 +1820,7 @@ void MainWindow::OnStatus(const QVector<LibRow>& rows) {
 			const bool analyzing = operation == "analyze" || _analyzeClocks.contains(TargetKey(visibleTarget));
 			const bool depotUpdating = _activeDepotTags.contains(_tags[t]);
 
-			_table->item(i, COL_SERVER)->setText(c.present ? (c.owned ? "ATTACHED" : c.up ? "SHARED" :
+			_table->item(i, COL_SERVER)->setText(c.present ? (c.owned ? "attached" : c.up ? "shared" :
 																							"closed") :
 															 "—");
 			_table->item(i, COL_SERVER)->setToolTip(c.up ? "IDA Nexus · " + c.backend + " · " + c.instanceId : "No open database");
@@ -1757,11 +2019,20 @@ void MainWindow::OnBusy(bool busy) {
 	if (_versionCombo) {
 		_versionCombo->setEnabled(!busy && _tagCombo && _tagCombo->count() > 0);
 	}
+	if (_compareCombo) {
+		_compareCombo->setEnabled(!busy && _tagCombo && _tagCombo->count() > 0);
+	}
+	if (_labelRevBtn) {
+		_labelRevBtn->setEnabled(!busy && _tagCombo && _tagCombo->count() > 0);
+	}
 	if (_tagCombo) {
 		_tagCombo->setEnabled(!busy);
 	}
 	if (_table) {
 		static_cast<SelectHeader*>(_table->horizontalHeader())->SetSelectionEnabled(!busy);
+	}
+	if (_workbenchMcpBtn) {
+		_workbenchMcpBtn->setEnabled(!busy);
 	}
 	if (_mcpBtn) {
 		_mcpBtn->setEnabled(!busy);
@@ -1827,10 +2098,16 @@ QString MainWindow::ActionBlocker(Action action, const Target& target) const {
 	if (state.analyzing) { return "analyzing"; }
 	if (state.starting) { return "database operation in progress"; }
 	if (action == Action::Start && state.owned) { return "already attached in Workbench"; }
-	if (action == Action::OpenIda && state.up) {
-		return state.backend == "gui" ? "already open in IDA GUI" : "release the headless database in all clients before opening the GUI";
+	if (state.up && state.backend == "gui" && action != Action::Start) {
+		return action == Action::OpenIda ? "already open in IDA GUI" : "open in IDA GUI — close that window before changing files";
 	}
-	if (state.up && action != Action::Start) { return "database is open — release it in all clients before changing files"; }
+	// Headless databases held by Workbench's own MCP lease can be saved & released
+	// automatically before Replace, Analyze, Open IDA, or Delete. Databases held ONLY
+	// by another client (shared) cannot be revoked by Workbench.
+	if (state.up && !state.owned && action != Action::Start && action != Action::Delete) {
+		return action == Action::OpenIda ? "open in another client (shared) — release it there before opening the GUI" :
+										   "open in another client (shared) — release it there before changing files";
+	}
 
 	switch (action) {
 		using enum Action;
@@ -1839,6 +2116,9 @@ QString MainWindow::ActionBlocker(Action action, const Target& target) const {
 		case OpenIda:
 			return (state.hasDb || state.localBin) ? QString() : "no database and no binary";
 		case Analyze:
+			if (!target.revision.isEmpty()) {
+				return state.localBin ? QString() : "no binary in this revision";
+			}
 			return (state.localBin || state.srcBin) ? QString() : "no binary here";
 		case Replace:
 			if (!state.srcBin) {
@@ -1942,8 +2222,7 @@ void MainWindow::UpdateActionButtons() {
 	apply(_startBtn, Action::Start, "Open selected databases through Hex-Rays MCP", "Opens", _ready ? QString() : readyGate);
 	apply(_openIdaBtn, Action::OpenIda, "Open the .i64 database in IDA, or import the binary when there is none", "Opens", !_ready ? readyGate : selection.size() > 1 ? QStringLiteral("IDA opens one module at a time — check a single row.") :
 																																										QString());
-	apply(_analyzeBtn, Action::Analyze, "Analyze", "Rebuilds the database of", archived ? archivedGate : _ready ? QString() :
-																												  readyGate);
+	apply(_analyzeBtn, Action::Analyze, "Analyze", "Rebuilds the database of", _ready ? QString() : readyGate);
 	apply(_replaceBtn, Action::Replace, "Replace", "Pulls from source for", archived ? archivedGate : QString());
 	apply(_deleteBtn, Action::Delete, "Delete from workbench (files on disk are kept)", "Removes", depotRunning ? QStringLiteral("Wait for the depot update to finish.") : archived ? archivedGate :
 																																													  QString());
@@ -2117,7 +2396,17 @@ void MainWindow::DoAnalyze() {
 		OnLog(skipped.isEmpty() ? "(check at least one module)" : QString("(nothing to analyze — %1)").arg(skipped.join("; ")));
 		return;
 	}
+	bool hasAttached = false;
+	for (const Target& t : targets) {
+		if (_rowState.value(RowKey(t.name, t.tag)).owned) {
+			hasAttached = true;
+			break;
+		}
+	}
 	QString text = QString("Analyze %1?\nThis overwrites their .i64 (annotations lost) and can take minutes.").arg(Modules(targets.size()));
+	if (hasAttached) {
+		text += "\n\nActive Workbench MCP leases will be saved and released automatically first.";
+	}
 	if (!skipped.isEmpty()) {
 		text += QString("\n\nSkipping %1 of the %2 checked:\n%3").arg(skipped.size()).arg(Modules(selection.size()), SkipList(skipped, 12));
 	}
@@ -2138,12 +2427,22 @@ void MainWindow::DoReplace() {
 		OnLog(skipped.isEmpty() ? "(check at least one module)" : QString("(nothing to replace — %1)").arg(skipped.join("; ")));
 		return;
 	}
+	bool hasAttached = false;
+	for (const Target& t : targets) {
+		if (_rowState.value(RowKey(t.name, t.tag)).owned) {
+			hasAttached = true;
+			break;
+		}
+	}
 	QString text = QString("Replace %1 from their source folder?\n\n"
 						   "• If the source has an IDA database next to the binary, the binary "
 						   "and its .i64 are copied over — ready without re-analysis.\n"
 						   "• If it doesn't, only the fresh binary is copied and the stale "
 						   "database here is removed — press Analyze afterwards.")
 					   .arg(Modules(targets.size()));
+	if (hasAttached) {
+		text += "\n\nActive Workbench MCP leases will be saved and released automatically first.";
+	}
 	if (!skipped.isEmpty()) {
 		text += QString("\n\nSkipping %1 of the %2 checked:\n%3").arg(skipped.size()).arg(Modules(selection.size()), SkipList(skipped, 12));
 	}
@@ -2341,6 +2640,16 @@ void MainWindow::DoDelete() {
 	}
 	LogSkipped("delete", skipped);
 
+	QVector<Target> ownedToRelease;
+	for (const Target& t : targets) {
+		if (_rowState.value(RowKey(t.name, t.tag)).owned) {
+			ownedToRelease.push_back(t);
+		}
+	}
+	if (!ownedToRelease.isEmpty()) {
+		emit RequestStop(ownedToRelease);
+	}
+
 	ConfigView cfg = _cfg;
 	// Extra libraries: drop the exact (tag, name) entries.
 	for (const auto& e : extras) {
@@ -2480,61 +2789,69 @@ void MainWindow::AddBinary() {
 	emit RequestSaveConfig(cfg);
 }
 
-// One server configuration plus exact paths from the current selection.
+// One-time MCP configuration for AI agents (ida94 + ida-workbench) plus optional agent rules.
 void MainWindow::ShowMcpData() {
 	QDialog dialog(this);
 	dialog.setWindowTitle("Connect agents");
-	dialog.resize(840, 620);
+	dialog.resize(860, 620);
 	auto* root = new QVBoxLayout(&dialog);
 	root->setContentsMargins(24, 24, 24, 24);
-	root->setSpacing(16);
-	auto* title = new QLabel("Connect Codex or Claude to IDA");
+	root->setSpacing(12);
+	auto* title = new QLabel("Connect AI agents to IDA");
 	title->setObjectName("mcpTitle");
 	root->addWidget(title);
-	root->addWidget(Ui::Hint("Add the server once and restart your agent. It can open any selected library by its path. "
-							 "Workbench does not need to keep a separate server running for every library."));
+	root->addWidget(Ui::Hint("Add both servers once and restart your agent: ida-workbench exposes your workspaces, "
+							 "managed .i64 paths, revision history and diffs, while ida94 opens and analyzes them in IDA."));
+	root->addSpacing(6);
 	const QString executable = _cfg.uvx.isEmpty() ? QStringLiteral("uvx") : _cfg.uvx;
 	const QString idaDirectory = QFileInfo(_cfg.idaGui).absolutePath();
-	QVector<Target> targets = SelectedTargets();
-	const bool selection = !targets.isEmpty();
-	if (!selection) {
-		targets = SelectedTargets(false);
-	}
-	// The same resolution Start uses, so agents open exactly the files Workbench would.
-	const QVector<Workspace> workspaces = AllWorkspaces(_cfg);
-	QJsonArray libraries;
-	for (const Target& target : targets) {
-		const auto instance = ResolveInstance(workspaces, _cfg.extraLibs, target);
-		if (!instance) { continue; }
-		const QString input = DatabaseInput(instance->binary);
-		libraries.append(QJsonObject{{"tag", target.tag}, {"module", target.name}, {"revision", target.revision.isEmpty() ? "Current" : target.revision}, {"path", QDir::toNativeSeparators(QFileInfo(input).absoluteFilePath())}, {"exists", QFile::exists(input)}});
-	}
-	const QString prompt = QString("Use the official Hex-Rays MCP server %1 to open the following libraries by their exact paths. "
-								   "Prefer the supplied IDA databases so existing analysis is preserved. Files marked exists=false must be prepared in Workbench first. "
-								   "Keep the tag, module and revision associated with each database when comparing them.\n\n")
-							   .arg(McpClient::SERVER_NAME)
-						   + QString::fromUtf8(QJsonDocument(libraries).toJson(QJsonDocument::Indented));
+	const QString workbenchUrl = WorkbenchMcpServer::UrlForPort(_workbenchMcpPort > 0 ? _workbenchMcpPort : _cfg.workbenchMcp.port);
 	struct Page {
-		QString name, text, file;
+		QString name, text, file, hint;
 		CodeHighlighter::Mode mode;
+		bool wrap = false;
 	};
 	const QVector<Page> pages = {
-		{"Codex · config.toml", McpClient::CodexConfiguration(executable, idaDirectory), QString("%1-config.toml").arg(McpClient::SERVER_NAME), CodeHighlighter::Toml},
-		{"Claude Code · .mcp.json", McpClient::ClaudeConfiguration(executable, idaDirectory), ".mcp.json", CodeHighlighter::Json},
-		{QString("%1 libraries · %2").arg(selection ? "Selected" : "Visible").arg(libraries.size()), prompt, "ida-libraries.txt", CodeHighlighter::Json}
+		{"Antigravity", McpClient::AntigravityConfiguration(executable, idaDirectory, workbenchUrl), "mcp_config.json",
+		 "Merge into ~/.gemini/config/mcp_config.json (or Plugins ▸ Installed ▸ MCP Servers ▸ Copy Config File Path), then restart Antigravity.",
+		 CodeHighlighter::Json, false},
+		{"Codex", McpClient::CodexConfiguration(executable, idaDirectory, workbenchUrl), QString("%1-config.toml").arg(McpClient::SERVER_NAME),
+		 "Merge into ~/.codex/config.toml, then restart Codex.",
+		 CodeHighlighter::Toml, false},
+		{"Claude Code", McpClient::ClaudeConfiguration(executable, idaDirectory, workbenchUrl), ".mcp.json",
+		 "Merge into .mcp.json in your project root, then restart Claude Code.",
+		 CodeHighlighter::Json, false},
+		{"Agent rules", McpClient::AgentInstructions(), "ida-workbench-rules.md",
+		 "Optional one-time rules: paste into AGENTS.md, GEMINI.md or CLAUDE.md so your agent always queries ida-workbench before ida94.",
+		 CodeHighlighter::Markdown, true},
 	};
-	auto* tabs = new QTabWidget;
+	auto* tabBar = new QTabBar;
+	tabBar->setDrawBase(false);
+	tabBar->setExpanding(false);
+	tabBar->setUsesScrollButtons(false);
+	auto* codeFrame = new QFrame;
+	auto* codeFrameLay = new QVBoxLayout(codeFrame);
+	codeFrameLay->setContentsMargins(0, 0, 0, 0);
+	auto* codeStack = new QStackedWidget;
+	codeFrameLay->addWidget(codeStack);
 	for (const Page& page : pages) {
+		tabBar->addTab(page.name);
 		auto* editor = new QPlainTextEdit(page.text);
 		editor->setReadOnly(true);
-		editor->setLineWrapMode(QPlainTextEdit::NoWrap);
+		editor->setFrameShape(QFrame::NoFrame);
+		editor->setLineWrapMode(page.wrap ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
 		editor->setObjectName("mcpCode");
+		Ui::OverlayVerticalScrollBar(editor);
 		new CodeHighlighter(editor->document(), page.mode);
-		tabs->addTab(editor, page.name);
+		codeStack->addWidget(editor);
 	}
-	root->addWidget(tabs, 1);
-	root->addWidget(Ui::Hint("Codex: merge the first tab into ~/.codex/config.toml. Claude Code: merge the second tab into your project's .mcp.json. "
-							 "The last tab is a message to paste into your agent; it follows the checked rows, or all visible rows when nothing is checked."));
+	Ui::RoundedSurface(codeFrame, 14.0, Pal::OUTLINE_VARIANT);
+	root->addWidget(tabBar);
+	root->addWidget(codeFrame, 1);
+	auto* tabHint = Ui::Hint(pages.first().hint);
+	tabHint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	root->addWidget(tabHint);
+	root->addSpacing(4);
 	auto* footer = new QHBoxLayout;
 	auto* copy = Ui::IconButton("content_copy", "Copy", nullptr, true);
 	auto* save = Ui::IconButton("download", "Save as…", "tonal");
@@ -2544,12 +2861,19 @@ void MainWindow::ShowMcpData() {
 	footer->addStretch();
 	footer->addWidget(close);
 	root->addLayout(footer);
-	connect(copy, &QPushButton::clicked, &dialog, [tabs, pages, copy] {
-		QApplication::clipboard()->setText(pages[tabs->currentIndex()].text);
+	connect(tabBar, &QTabBar::currentChanged, &dialog, [codeStack, copy, tabHint, pages](int idx) {
+		codeStack->setCurrentIndex(idx);
+		copy->setText("Copy");
+		if (idx >= 0 && idx < pages.size()) {
+			tabHint->setText(pages[idx].hint);
+		}
+	});
+	connect(copy, &QPushButton::clicked, &dialog, [tabBar, pages, copy] {
+		QApplication::clipboard()->setText(pages[tabBar->currentIndex()].text);
 		copy->setText("Copied");
 	});
-	connect(save, &QPushButton::clicked, &dialog, [this, tabs, pages] {
-		const Page& page = pages[tabs->currentIndex()];
+	connect(save, &QPushButton::clicked, &dialog, [this, tabBar, pages] {
+		const Page& page = pages[tabBar->currentIndex()];
 		const QString path = QFileDialog::getSaveFileName(this, "Save connection information", QDir::homePath() + "/" + page.file);
 		if (path.isEmpty()) { return; }
 		QSaveFile file(path);

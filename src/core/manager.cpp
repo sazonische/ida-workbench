@@ -1,5 +1,7 @@
 #include "manager.h"
 #include "mcp_client.h"
+#include "revisions.h"
+#include "workbench_mcp.h"
 
 #include "logging.h"
 #include "paths.h"
@@ -352,6 +354,9 @@ static QString ValidateConfig(const ConfigView& cfg) {
 	if (cfg.maxLogMB < 0 || cfg.maxLogMB > MAX_LOG_MB_CEILING) {
 		return QString("Max log size must be 0 (unlimited) to %1 MB.").arg(MAX_LOG_MB_CEILING);
 	}
+	if (cfg.workbenchMcp.port != 0 && (cfg.workbenchMcp.port < 1024 || cfg.workbenchMcp.port > 65535)) {
+		return "Workbench MCP port must be between 1024 and 65535.";
+	}
 
 	QSet<QString> tags;
 	QSet<QString> instances;
@@ -674,6 +679,10 @@ bool Manager::LoadConfig(const QString& path, QString* err) {
 	next.analysisArgs = c.value("analysisArgs").toString().trimmed();
 	const int ml = c.value("maxLogSizeMB").toInt(DEFAULT_MAX_LOG_MB);
 	next.maxLogMB = (ml >= 0 && ml <= MAX_LOG_MB_CEILING) ? ml : DEFAULT_MAX_LOG_MB;
+	const QJsonObject wbMcp = c.value("workbenchMcp").toObject();
+	next.workbenchMcp.enabled = wbMcp.value("enabled").toBool(true);
+	const int wbPort = wbMcp.value("port").toInt(WorkbenchMcpServer::DEFAULT_PORT);
+	next.workbenchMcp.port = (wbPort == 0 || (wbPort >= 1024 && wbPort <= 65535)) ? wbPort : WorkbenchMcpServer::DEFAULT_PORT;
 	const QJsonObject downloader = c.value("depotDownloader").toObject();
 	next.depotDownloader.executable = ExpandUserPath(downloader.value("executable").toString("DepotDownloader.exe").trimmed());
 	next.depotDownloader.timeoutMinutes = qBound(1, downloader.value("timeoutMinutes").toInt(30), 240);
@@ -781,6 +790,7 @@ bool Manager::LoadConfig(const QString& path, QString* err) {
 			c["logDir"] = Paths::DefaultLogDirSetting();
 		}
 		c["analysisArgs"] = next.analysisArgs;
+		c["workbenchMcp"] = QJsonObject{{"enabled", next.workbenchMcp.enabled}, {"port", next.workbenchMcp.port}};
 		c["depotDownloader"] = QJsonObject{{"executable", next.depotDownloader.executable}, {"timeoutMinutes", next.depotDownloader.timeoutMinutes}};
 		c["workspaces"] = WorkspacesJson(next.workspaces, false);
 		c["steamWorkspaces"] = WorkspacesJson(next.steamWorkspaces, true);
@@ -809,6 +819,7 @@ bool Manager::LoadConfig(const QString& path, QString* err) {
 	_logDir = next.logDir;
 	_analysisArgs = next.analysisArgs;
 	_maxLogMB = next.maxLogMB;
+	_workbenchMcpCfg = next.workbenchMcp;
 	_depotDownloader = next.depotDownloader;
 	_workspaces = AllWorkspaces(next);
 	_extraLibs = next.extraLibs;
@@ -835,6 +846,7 @@ bool Manager::CreateDefaultConfig(const QString& path, QString* err) {
 	root["logDir"] = Paths::DefaultLogDirSetting();
 	root["maxLogSizeMB"] = DEFAULT_MAX_LOG_MB;
 	root["analysisArgs"] = "";
+	root["workbenchMcp"] = QJsonObject{{"enabled", true}, {"port", WorkbenchMcpServer::DEFAULT_PORT}};
 	root["depotDownloader"] = QJsonObject{{"executable", "DepotDownloader.exe"}, {"timeoutMinutes", 30}};
 	root["extraLibs"] = QJsonArray{};
 	root["workspaces"] = QJsonArray{};
@@ -1195,6 +1207,17 @@ void Manager::OpenDatabase(const Target& target, bool gui) {
 		return;
 	}
 	if (gui && _databases.contains(path) && _databases.value(path).value("backend").toString() != "gui") {
+		if (_leases.contains(path)) {
+			emit Log("[open] " + label + ": saving and releasing Workbench MCP lease before opening in IDA GUI...");
+			ReleaseDatabase(path, [this, target, label](bool finalLease) {
+				if (finalLease) {
+					OpenDatabase(target, true);
+				} else {
+					emit Log("[skip] " + label + ": Workbench released its lease, but another client still holds the headless database");
+				}
+			});
+			return;
+		}
 		emit Log("[skip] " + label + ": release the headless database in all clients before opening it in the GUI");
 		return;
 	}
@@ -1228,33 +1251,49 @@ void Manager::OpenDatabase(const Target& target, bool gui) {
 			Refresh(); }, 300000);
 }
 
-void Manager::ReleaseDatabase(const QString& path) {
+void Manager::ReleaseDatabase(const QString& path, std::function<void(bool finalLease)> afterRelease) {
 	if (!_leases.contains(path) || !_mcp) {
 		emit Log("[release] No Workbench lease for " + path + "; other clients and GUI windows stay open");
+		if (afterRelease) {
+			afterRelease(false);
+		}
 		return;
 	}
-	if (_opening.contains(path)) { return; }
+	if (_opening.contains(path)) {
+		if (afterRelease) {
+			afterRelease(false);
+		}
+		return;
+	}
 	_opening.insert(path);
 	++_databaseEpoch;
 	const QString id = _leases.value(path);
 	PublishStatus();
-	_mcp->Call("save_database", {{"instance_id", id}}, [this, path, id](const QJsonObject&, const QString& error) {
+	_mcp->Call("save_database", {{"instance_id", id}}, [this, path, id, afterRelease = std::move(afterRelease)](const QJsonObject&, const QString& error) mutable {
 		if (_shuttingDown) { return; }
 		if (!error.isEmpty()) {
 			_opening.remove(path);
 			emit Log("[fail] Save before release failed: " + error + ". The Workbench lease was kept.");
+			if (afterRelease) {
+				afterRelease(false);
+			}
 			Refresh();
 			return;
 		}
-		_mcp->Call("close_database", {{"instance_id", id}}, [this, path](const QJsonObject& result, const QString& closeError) {
+		_mcp->Call("close_database", {{"instance_id", id}}, [this, path, afterRelease = std::move(afterRelease)](const QJsonObject& result, const QString& closeError) mutable {
 			++_databaseEpoch;
 			_opening.remove(path);
 			if (_shuttingDown) { return; }
+			bool finalLease = false;
 			if (closeError.isEmpty()) {
 				_leases.remove(path);
-				if (result.value("final_lease").toBool()) { _databases.remove(path); }
-				emit Log("[release] Workbench detached from " + path + "; GUI and other clients retain their databases");
+				finalLease = result.value("final_lease").toBool();
+				if (finalLease) { _databases.remove(path); }
+				emit Log("[release] Workbench detached from " + path + (finalLease ? "" : "; GUI and other clients retain their databases"));
 			} else { emit Log("[fail] Cannot release database: " + closeError); }
+			if (afterRelease) {
+				afterRelease(closeError.isEmpty() && finalLease);
+			}
 			Refresh(); }, 65000);
 	});
 }
@@ -1586,11 +1625,6 @@ void Manager::Analyze(const QVector<Target>& targets, bool force) {
 	int launched = 0;
 	int skipped = 0;
 	for (const Target& target : targets) {
-		if (!target.revision.isEmpty()) {
-			emit Log(QString("[skip] %1@%2: stored revisions are read-only").arg(target.name, target.tag));
-			++skipped;
-			continue;
-		}
 		const QString key = TargetKey(target);
 		const auto resolved = ResolveTarget(target);
 		if (!resolved) {
@@ -1598,7 +1632,21 @@ void Manager::Analyze(const QVector<Target>& targets, bool force) {
 			continue;
 		}
 		const Instance inst = *resolved;
-		const QString label = QString("%1@%2").arg(inst.name, inst.tag);
+		const QString label = target.revision.isEmpty() ? QString("%1@%2").arg(inst.name, inst.tag) : QString("%1@%2 [%3]").arg(inst.name, inst.tag, target.revision);
+		const QString dbKey = DatabaseKey(inst.binary);
+		if (_leases.contains(dbKey) && !_opening.contains(dbKey) && !_depotTags.contains(target.tag) && !AnalyzingDatabase(dbKey) &&
+			_databases.value(dbKey).value("backend").toString() != "gui") {
+			emit Log(QString("[analyze] %1: saving and releasing Workbench MCP lease before analyzing...").arg(label));
+			ReleaseDatabase(dbKey, [this, target, force, label](bool finalLease) {
+				if (finalLease) {
+					Analyze({target}, force);
+				} else {
+					emit Log(QString("[skip] %1: Workbench released its lease, but another client or IDA window still holds this database").arg(label));
+				}
+			});
+			++launched;
+			continue;
+		}
 		if (const QString busy = TargetBusyReason(target); !busy.isEmpty()) {
 			emit Log(QString("[skip] %1: %2").arg(label, busy));
 			++skipped;
@@ -1623,7 +1671,9 @@ void Manager::Analyze(const QVector<Target>& targets, bool force) {
 			++skipped;
 			continue;
 		}
-		const bool pullSource = inst.hasSource && !QFile::exists(bin);
+		// Historical revisions never pull binaries from the live source folder; they only
+		// analyze the binary already captured inside that revision snapshot.
+		const bool pullSource = inst.hasSource && target.revision.isEmpty() && !QFile::exists(bin);
 		if (pullSource && !QFile::exists(inst.sourceBinary)) {
 			emit Log(QString("[skip] %1: source file is missing: %2").arg(label, inst.sourceBinary));
 			++skipped;
@@ -1777,6 +1827,11 @@ void Manager::FinalizeAnalyze(const QString& key) {
 
 Manager::~Manager() {
 	_shuttingDown = true;
+	if (_workbenchMcp) {
+		QObject::disconnect(_workbenchMcp, nullptr, this, nullptr);
+		delete _workbenchMcp;
+		_workbenchMcp = nullptr;
+	}
 	delete _mcp; // ~McpClient sends EOF so Nexus releases this session's leases
 	_mcp = nullptr;
 	for (ActiveAnalyze* job : _analyzeJobs) {
@@ -1798,6 +1853,30 @@ Manager::~Manager() {
 void Manager::Replace(const QVector<Target>& targets) {
 	int n = 0;
 	const QString revision = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz");
+	QHash<QString, QSet<QString>> archivedFilesByTag;
+	QHash<QString, QHash<QString, QString>> preReplaceHashesByTag;
+	QSet<QString> replacedTags;
+
+	auto capturePreHashes = [&](const QString& wsTag) {
+		if (preReplaceHashesByTag.contains(wsTag)) {
+			return;
+		}
+		QHash<QString, QString> hashes;
+		for (const Workspace& ws : _workspaces) {
+			if (ws.tag != wsTag) {
+				continue;
+			}
+			for (const QString& rel : ws.files) {
+				const QString path = QDir(ws.output).filePath(rel);
+				if (QFile::exists(path)) {
+					hashes.insert(rel, Sha256(path));
+				}
+			}
+			break;
+		}
+		preReplaceHashesByTag.insert(wsTag, hashes);
+	};
+
 	for (const Target& t : targets) {
 		const auto resolved = ResolveTarget(t);
 		if (!resolved) {
@@ -1805,6 +1884,19 @@ void Manager::Replace(const QVector<Target>& targets) {
 		}
 		const Instance* inst = &*resolved;
 		const QString tag = QString("%1@%2").arg(inst->name, inst->tag);
+		const QString dbKey = DatabaseKey(inst->binary);
+		if (_leases.contains(dbKey) && !_opening.contains(dbKey) && !_depotTags.contains(t.tag) && !AnalyzingDatabase(dbKey) &&
+			_databases.value(dbKey).value("backend").toString() != "gui" && inst->hasSource && inst->storedVersion.isEmpty()) {
+			emit Log(QString("[replace] %1: saving and releasing Workbench MCP lease before replacing...").arg(tag));
+			ReleaseDatabase(dbKey, [this, t, tag](bool finalLease) {
+				if (finalLease) {
+					Replace({t});
+				} else {
+					emit Log(QString("[skip] %1: Workbench released its lease, but another client or IDA window still holds this database").arg(tag));
+				}
+			});
+			continue;
+		}
 		// Crash leftovers nobody holds do not block Replace: they travel into the
 		// revision with the old binary, so the unsaved work stays recoverable.
 		if (const QString busy = TargetBusyReason(t, true); !busy.isEmpty()) {
@@ -1890,6 +1982,8 @@ void Manager::Replace(const QVector<Target>& targets) {
 			continue;
 		}
 
+		capturePreHashes(inst->tag);
+
 		// Preserve the exact working state before changing it. One Replace batch
 		// shares one timestamp, so all changed files form a coherent revision.
 		const QString revisionDir = QDir(revisionsRoot).filePath(revision);
@@ -1919,6 +2013,7 @@ void Manager::Replace(const QVector<Target>& targets) {
 			continue;
 		}
 		if (archivedAny) {
+			archivedFilesByTag[inst->tag].insert(inst->relativeFile);
 			emit Log(QString("[revision] %1 -> %2").arg(tag, revision));
 		}
 		if (crashLeftovers) {
@@ -1971,10 +2066,286 @@ void Manager::Replace(const QVector<Target>& targets) {
 			emit Log(QString("[replaced] %1 <- source binary; stale database removed — press Analyze to rebuild")
 						 .arg(tag));
 		}
+		replacedTags.insert(inst->tag);
 		++n;
 	}
+
+	// Complete every archived revision into a full workspace snapshot: unchanged binaries
+	// are hardlinked (0 extra disk space on NTFS) and packed databases carried along so
+	// switching to any historical revision never leaves "No binary" holes.
+	for (const QString& wsTag : replacedTags) {
+		const Workspace* ws = nullptr;
+		for (const Workspace& candidate : _workspaces) {
+			if (candidate.tag == wsTag) {
+				ws = &candidate;
+				break;
+			}
+		}
+		if (!ws) {
+			continue;
+		}
+		const QString revisionDir = QDir(ws->output).filePath("revisions/" + revision);
+		const Revisions::RevisionMeta previousCurrentMeta = Revisions::LoadMeta(ws->output);
+		if (archivedFilesByTag.contains(wsTag) && QDir(revisionDir).exists()) {
+			int linkedCount = 0;
+			const QSet<QString>& alreadyArchived = archivedFilesByTag.value(wsTag);
+			for (const QString& rel : ws->files) {
+				if (alreadyArchived.contains(rel)) {
+					continue;
+				}
+				const QString localFile = QDir(ws->output).filePath(rel);
+				const QString revFile = QDir(revisionDir).filePath(rel);
+				if (!QFile::exists(localFile)) {
+					continue;
+				}
+				QString linkErr;
+				bool usedHardLink = false;
+				if (Revisions::HardLinkOrCopy(localFile, revFile, &linkErr, &usedHardLink)) {
+					if (usedHardLink) {
+						++linkedCount;
+					}
+					if (!AnalyzingDatabase(DatabaseKey(localFile))) {
+						for (const QString& ext : QStringList{".i64", ".idb"}) {
+							if (QFile::exists(localFile + ext) && !QFile::exists(revFile + ext)) {
+								CopyFileAtomically(localFile + ext, revFile + ext, nullptr);
+							}
+						}
+					}
+				} else {
+					emit Log(QString("[warn] %1: could not carry unchanged %2 into snapshot %3: %4").arg(wsTag, rel, revision, linkErr));
+				}
+			}
+			Revisions::RevisionMeta revMeta = Revisions::BuildMeta(*ws, revision, revisionDir);
+			// Carry any label/notes that belonged to the previous Current into the archived snapshot.
+			revMeta.label = previousCurrentMeta.label;
+			revMeta.notes = previousCurrentMeta.notes;
+			Revisions::SaveMeta(revisionDir, revMeta);
+			if (linkedCount > 0) {
+				emit Log(QString("[snapshot] %1: revision %2 completed (%3 unchanged binary/binaries hardlinked)").arg(wsTag, revision).arg(linkedCount));
+			}
+		}
+		Revisions::RevisionMeta currentMeta = Revisions::BuildMeta(*ws, QStringLiteral("Current"), ws->output, preReplaceHashesByTag.value(wsTag));
+		currentMeta.label.clear();
+		currentMeta.notes.clear();
+		currentMeta.createdAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+		Revisions::SaveMeta(ws->output, currentMeta);
+	}
+
 	emit Log(QString("replace: %1 replaced.").arg(n));
 	Refresh();
+}
+
+QJsonObject Manager::SnapshotWorkspaceSync(const QString& tag, const QString& label, bool analyzeChanged) {
+	const Workspace* ws = nullptr;
+	for (const Workspace& candidate : _workspaces) {
+		if (candidate.tag.compare(tag, Qt::CaseInsensitive) == 0) {
+			ws = &candidate;
+			break;
+		}
+	}
+	if (!ws) {
+		return {{"ok", false}, {"error", QString("Workspace '%1' not found.").arg(tag)}};
+	}
+	if (ws->depot.enabled) {
+		return {{"ok", false}, {"error", QString("Workspace '%1' is a Steam depot; use Update Depot instead.").arg(ws->tag)}};
+	}
+
+	const QStringList revisionsBefore = StoredVersions(ws->tag);
+	QVector<Target> toReplace;
+	QStringList changedModules;
+	for (const QString& rel : ws->files) {
+		const QString local = QDir(ws->output).filePath(rel);
+		const QString src = QDir(ws->source).filePath(rel);
+		if (!QFile::exists(src)) {
+			continue;
+		}
+		const bool missingLocal = !QFile::exists(local);
+		const bool differs = !missingLocal && Sha256(local) != Sha256(src);
+		const bool srcHasFreshDb = QFile::exists(src + ".i64") && QFileInfo(src + ".i64").lastModified() >= QFileInfo(src).lastModified() && !QFile::exists(local + ".i64");
+		if (missingLocal || differs || srcHasFreshDb) {
+			const QString name = QFileInfo(rel).completeBaseName();
+			toReplace.push_back({ws->tag, name, {}});
+			changedModules << name;
+		}
+	}
+
+	if (toReplace.isEmpty()) {
+		if (!label.trimmed().isEmpty()) {
+			Revisions::SetLabel(*ws, {}, label, {});
+			Refresh();
+		}
+		return {
+			{"ok", true},
+			{"tag", ws->tag},
+			{"updated", false},
+			{"changed_modules", QJsonArray{}},
+			{"message", "Workspace is already in sync with live source."},
+		};
+	}
+
+	Replace(toReplace);
+
+	QString archivedRevision;
+	for (const QString& rev : StoredVersions(ws->tag)) {
+		if (!revisionsBefore.contains(rev)) {
+			archivedRevision = rev;
+			break;
+		}
+	}
+
+	if (!label.trimmed().isEmpty()) {
+		Revisions::SetLabel(*ws, {}, label, {});
+		Refresh();
+	}
+
+	QVector<Target> toAnalyze;
+	QJsonArray analyzedNames;
+	if (analyzeChanged) {
+		for (const Target& t : toReplace) {
+			const auto resolved = ResolveTarget(t);
+			if (resolved && QFile::exists(resolved->binary) && !QFile::exists(resolved->binary + ".i64")) {
+				toAnalyze.push_back(t);
+				analyzedNames.append(t.name);
+			}
+		}
+		if (!toAnalyze.isEmpty()) {
+			Analyze(toAnalyze, false);
+		}
+	}
+
+	return {
+		{"ok", true},
+		{"tag", ws->tag},
+		{"updated", true},
+		{"archived_revision", archivedRevision},
+		{"changed_modules", QJsonArray::fromStringList(changedModules)},
+		{"analysis_started", analyzedNames},
+		{"label", label.trimmed()},
+	};
+}
+
+void Manager::SnapshotWorkspace(const QString& tag, const QString& label, bool analyzeChanged) {
+	const QJsonObject res = SnapshotWorkspaceSync(tag, label, analyzeChanged);
+	if (!res.value("ok").toBool()) {
+		emit Log("[fail] snapshot: " + res.value("error").toString());
+	}
+}
+
+QJsonObject Manager::LabelRevisionSync(const QString& tag, const QString& revision, const QString& label, const QString& notes) {
+	const Workspace* ws = nullptr;
+	for (const Workspace& candidate : _workspaces) {
+		if (candidate.tag.compare(tag, Qt::CaseInsensitive) == 0) {
+			ws = &candidate;
+			break;
+		}
+	}
+	if (!ws) {
+		return {{"ok", false}, {"error", QString("Workspace '%1' not found.").arg(tag)}};
+	}
+	QString normalizedRev = revision.trimmed();
+	if (normalizedRev.compare("current", Qt::CaseInsensitive) == 0 || (ws->depot.enabled && normalizedRev == ws->depot.manifest)) {
+		normalizedRev.clear();
+	} else if (!normalizedRev.isEmpty() && !StoredVersions(ws->tag).contains(normalizedRev)) {
+		return {{"ok", false}, {"error", QString("Revision '%1' not found in workspace '%2'.").arg(normalizedRev, ws->tag)}};
+	}
+	QString err;
+	if (!Revisions::SetLabel(*ws, normalizedRev, label, notes, &err)) {
+		return {{"ok", false}, {"error", err}};
+	}
+	emit Log(QString("[revision] %1 (%2) labeled: %3")
+				 .arg(ws->tag, normalizedRev.isEmpty() ? QStringLiteral("Current") : normalizedRev, label.trimmed().isEmpty() ? QStringLiteral("(cleared)") : label.trimmed()));
+	Refresh();
+	return {
+		{"ok", true},
+		{"tag", ws->tag},
+		{"revision", normalizedRev.isEmpty() ? (ws->depot.enabled && !ws->depot.manifest.isEmpty() ? ws->depot.manifest : QStringLiteral("Current")) : normalizedRev},
+		{"label", label.trimmed()},
+		{"notes", notes.trimmed()},
+		{"pretty_label", Revisions::PrettyLabel(*ws, normalizedRev)},
+	};
+}
+
+void Manager::LabelRevision(const QString& tag, const QString& revision, const QString& label, const QString& notes) {
+	const QJsonObject res = LabelRevisionSync(tag, revision, label, notes);
+	if (!res.value("ok").toBool()) {
+		emit Log("[fail] label: " + res.value("error").toString());
+	}
+}
+
+bool Manager::WorkbenchMcpRunning() const {
+	return _workbenchMcp && _workbenchMcp->IsRunning();
+}
+
+int Manager::WorkbenchMcpListeningPort() const {
+	return _workbenchMcp && _workbenchMcp->IsRunning() ? _workbenchMcp->ListeningPort() : _workbenchMcpCfg.port;
+}
+
+QString Manager::WorkbenchMcpEndpoint() const {
+	return WorkbenchMcpServer::UrlForPort(WorkbenchMcpListeningPort());
+}
+
+void Manager::SyncWorkbenchMcp() {
+	if (_shuttingDown) {
+		return;
+	}
+	if (!_workbenchMcp) {
+		_workbenchMcp = new WorkbenchMcpServer(this, this);
+		connect(_workbenchMcp, &WorkbenchMcpServer::Log, this, &Manager::Log);
+		connect(_workbenchMcp, &WorkbenchMcpServer::StateChanged, this, [this](bool running, int port, const QString& err) {
+			emit WorkbenchMcpStateChanged(_workbenchMcpCfg.enabled, running, port, err);
+		});
+	}
+	if (!_workbenchMcpCfg.enabled) {
+		_workbenchMcp->Stop();
+		emit WorkbenchMcpStateChanged(false, false, _workbenchMcpCfg.port, {});
+		return;
+	}
+	QString err;
+	if (!_workbenchMcp->Start(_workbenchMcpCfg.port, &err)) {
+		emit WorkbenchMcpStateChanged(true, false, _workbenchMcpCfg.port, err);
+	}
+}
+
+void Manager::SetWorkbenchMcpEnabled(bool enabled) {
+	if (_workbenchMcpCfg.enabled == enabled && ((enabled && WorkbenchMcpRunning()) || (!enabled && !WorkbenchMcpRunning()))) {
+		emit WorkbenchMcpStateChanged(_workbenchMcpCfg.enabled, WorkbenchMcpRunning(), WorkbenchMcpListeningPort(), _workbenchMcp ? _workbenchMcp->LastError() : QString());
+		return;
+	}
+	ConfigView updated = View();
+	updated.workbenchMcp.enabled = enabled;
+	SaveConfig(updated);
+}
+
+QJsonObject Manager::LiveStatusSnapshot() const {
+	QJsonArray openDatabases;
+	for (auto it = _databases.cbegin(); it != _databases.cend(); ++it) {
+		QJsonObject rec = it.value();
+		rec["owned_by_workbench"] = _leases.contains(it.key());
+		rec["opening"] = _opening.contains(it.key());
+		openDatabases.append(rec);
+	}
+	QJsonArray activeAnalyses;
+	for (auto it = _analyzeJobs.cbegin(); it != _analyzeJobs.cend(); ++it) {
+		const ActiveAnalyze* job = it.value();
+		activeAnalyses.append(QJsonObject{
+			{"tag", job->target.tag},
+			{"module", job->target.name},
+			{"revision", job->target.revision.isEmpty() ? QStringLiteral("Current") : job->target.revision},
+			{"elapsed_ms", job->clock.elapsed()},
+		});
+	}
+	QJsonArray activeDepots;
+	for (const QString& depotTag : _depotTags) {
+		activeDepots.append(depotTag);
+	}
+	const Readiness r = ComputeReadiness();
+	return {
+		{"ok", true},
+		{"ready", r.Ready()},
+		{"open_databases", openDatabases},
+		{"active_analyses", activeAnalyses},
+		{"active_depots", activeDepots},
+	};
 }
 
 void Manager::UpdateDepot(const QStringList& requestedTags, const QString& requestedManifest, const QString& requestedUsername, const QString& requestedPassword, const QString& requestedAuthCode, bool rememberSession) {
@@ -2315,6 +2686,16 @@ void Manager::UpdateDepot(const QStringList& requestedTags, const QString& reque
 		QString error;
 		QStringList unchanged;
 		QStringList inUse;
+		QHash<QString, QString> previousManifestHashes;
+		if (!workspace.depot.manifest.isEmpty() && workspace.depot.manifest != manifest) {
+			for (const QString& rel : workspace.files) {
+				const QString prevPath = QDir(workspace.output).filePath(workspace.depot.manifest + "/" + rel);
+				if (QFile::exists(prevPath)) {
+					previousManifestHashes.insert(rel, Sha256(prevPath));
+				}
+			}
+		}
+
 		for (const QString& relative : downloadFiles) {
 			if (!ok) {
 				break;
@@ -2333,7 +2714,16 @@ void Manager::UpdateDepot(const QStringList& requestedTags, const QString& reque
 					continue;
 				}
 			}
-			ok = CopyFileAtomically(incoming, destination, &error);
+			// Unchanged binaries from the previous manifest can be hardlinked (0 extra disk space).
+			const QString incomingHash = Sha256(incoming);
+			const QString prevSame = (!workspace.depot.manifest.isEmpty() && workspace.depot.manifest != manifest && previousManifestHashes.value(relative) == incomingHash)
+										 ? QDir(workspace.output).filePath(workspace.depot.manifest + "/" + relative)
+										 : QString();
+			if (!prevSame.isEmpty() && QFile::exists(prevSame)) {
+				ok = Revisions::HardLinkOrCopy(prevSame, destination, &error);
+			} else {
+				ok = CopyFileAtomically(incoming, destination, &error);
+			}
 			if (!ok) {
 				break;
 			}
@@ -2352,7 +2742,7 @@ void Manager::UpdateDepot(const QStringList& requestedTags, const QString& reque
 			sidecarSources << QDir(workspace.output).filePath(relative);
 			const QString moduleName = QFileInfo(relative).completeBaseName();
 			for (const QString& previous : sidecarSources) {
-				if (!QFile::exists(previous) || Sha256(previous) != Sha256(incoming)) {
+				if (!QFile::exists(previous) || Sha256(previous) != incomingHash) {
 					continue;
 				}
 				// An analyzer has that database moved aside and half-rewritten; copying it now
@@ -2414,6 +2804,15 @@ void Manager::UpdateDepot(const QStringList& requestedTags, const QString& reque
 			}
 		}
 
+		Revisions::RevisionMeta manifestMeta = Revisions::BuildMeta(workspace, manifest, manifestRoot, previousManifestHashes);
+		if (!patchVersion.isEmpty()) {
+			manifestMeta.patchVersion = patchVersion;
+		}
+		if (!serverVersion.isEmpty()) {
+			manifestMeta.serverVersion = serverVersion;
+		}
+		Revisions::SaveMeta(manifestRoot, manifestMeta);
+
 		if (historicalImport) {
 			++imported;
 			QStringList versionDetails;
@@ -2468,6 +2867,7 @@ ConfigView Manager::View() const {
 	v.analysisArgs = _analysisArgs;
 	v.configPath = _configPath;
 	v.maxLogMB = _maxLogMB;
+	v.workbenchMcp = _workbenchMcpCfg;
 	v.depotDownloader = _depotDownloader;
 	for (const Workspace& workspace : _workspaces) {
 		(workspace.depot.enabled ? v.steamWorkspaces : v.workspaces) << workspace;
@@ -2511,6 +2911,10 @@ void Manager::SaveConfig(const ConfigView& cfgIn) {
 	root["logDir"] = cfg.logDir.trimmed();
 	root["maxLogSizeMB"] = (cfg.maxLogMB >= 0 && cfg.maxLogMB <= MAX_LOG_MB_CEILING) ? cfg.maxLogMB : DEFAULT_MAX_LOG_MB;
 	root["analysisArgs"] = cfg.analysisArgs.trimmed();
+	root["workbenchMcp"] = QJsonObject{
+		{"enabled", cfg.workbenchMcp.enabled},
+		{"port", cfg.workbenchMcp.port == 0 ? 0 : qBound(1024, cfg.workbenchMcp.port, 65535)},
+	};
 	root["ida"] = QJsonObject{{"gui", cfg.idaGui.trimmed()}, {"text", cfg.idaText.trimmed()}};
 	root["depotDownloader"] = QJsonObject{
 		{"executable", cfg.depotDownloader.executable.trimmed().isEmpty() ? "DepotDownloader.exe" : cfg.depotDownloader.executable.trimmed()},
@@ -2555,6 +2959,7 @@ void Manager::SaveConfig(const ConfigView& cfgIn) {
 	}
 	emit ConfigLoaded(View());
 	emit ConfigSaveFinished(true, "Configuration saved.");
+	SyncWorkbenchMcp();
 	Refresh();
 }
 
@@ -2592,6 +2997,7 @@ void Manager::ImportConfig(const QString& sourcePath) {
 		emit Log("config imported: " + src);
 		emit ConfigLoaded(View());
 		emit ConfigSaveFinished(true, "Configuration imported.");
+		SyncWorkbenchMcp();
 		Refresh();
 		return;
 	}

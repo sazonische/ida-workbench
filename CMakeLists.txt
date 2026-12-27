@@ -38,6 +38,8 @@ qt_add_executable(ida-workbench
     src/main.cpp
     src/core/manager.cpp
     src/core/mcp_client.cpp
+    src/core/workbench_mcp.cpp
+    src/core/revisions.cpp
     src/core/logging.cpp
     src/ui/main_window.cpp
     src/ui/settings_panel.cpp
@@ -96,7 +98,7 @@ include(CTest)
 if (BUILD_TESTING)
 	add_executable(fake-mcp tests/fake_mcp.cpp)
 	target_link_libraries(fake-mcp PRIVATE Qt6::Core)
-	add_executable(mcp-tests tests/mcp_tests.cpp src/core/mcp_client.cpp src/core/manager.cpp src/core/logging.cpp)
+	add_executable(mcp-tests tests/mcp_tests.cpp src/core/mcp_client.cpp src/core/manager.cpp src/core/workbench_mcp.cpp src/core/revisions.cpp src/core/logging.cpp)
 	target_include_directories(mcp-tests PRIVATE src src/core)
 	target_link_libraries(mcp-tests PRIVATE Qt6::Core Qt6::Network)
 	add_test(NAME official-mcp-leases COMMAND mcp-tests $<TARGET_FILE:fake-mcp>)
@@ -107,7 +109,9 @@ if (BUILD_TESTING)
 	add_executable(manager-config-tests
         tests/manager_config_tests.cpp
         src/core/manager.cpp
-    src/core/mcp_client.cpp
+        src/core/mcp_client.cpp
+        src/core/workbench_mcp.cpp
+        src/core/revisions.cpp
         src/core/logging.cpp
     )
     target_include_directories(manager-config-tests PRIVATE src src/core)
@@ -117,15 +121,27 @@ if (BUILD_TESTING)
 	target_include_directories(logging-tests PRIVATE src src/core)
 	target_link_libraries(logging-tests PRIVATE Qt6::Core)
 	add_test(NAME shared-log-tail-trimming COMMAND logging-tests)
+	add_executable(workbench-mcp-tests
+		tests/workbench_mcp_tests.cpp
+		src/core/workbench_mcp.cpp
+		src/core/revisions.cpp
+		src/core/manager.cpp
+		src/core/mcp_client.cpp
+		src/core/logging.cpp
+	)
+	target_include_directories(workbench-mcp-tests PRIVATE src src/core)
+	target_link_libraries(workbench-mcp-tests PRIVATE Qt6::Core Qt6::Network)
+	add_test(NAME workbench-mcp-server COMMAND workbench-mcp-tests)
     if (WIN32)
 		target_link_libraries(manager-config-tests PRIVATE version)
 		target_link_libraries(mcp-tests PRIVATE version)
+		target_link_libraries(workbench-mcp-tests PRIVATE version)
         get_target_property(QT_CORE_RUNTIME Qt6::Core IMPORTED_LOCATION_RELEASE)
         if (NOT QT_CORE_RUNTIME)
             get_target_property(QT_CORE_RUNTIME Qt6::Core IMPORTED_LOCATION)
         endif()
         get_filename_component(QT_RUNTIME_DIR "${QT_CORE_RUNTIME}" DIRECTORY)
-        set_tests_properties(manager-workspace-revisions shared-log-tail-trimming official-mcp-leases PROPERTIES
+        set_tests_properties(manager-workspace-revisions shared-log-tail-trimming official-mcp-leases workbench-mcp-server PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_RUNTIME_DIR}")
     endif()
 endif()

@@ -22,8 +22,10 @@ public:
 	void Call(const QString& tool, const QJsonObject& arguments, Reply reply, int timeoutMs = 180000);
 	void Shutdown();
 	static QString FindUvx();
-	static QString ClaudeConfiguration(const QString& executable, const QString& idaDirectory);
-	static QString CodexConfiguration(const QString& executable, const QString& idaDirectory);
+	static QString AntigravityConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl = {});
+	static QString ClaudeConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl = {});
+	static QString CodexConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl = {});
+	static QString AgentInstructions();
 
 signals:
 	void Log(const QString& message);

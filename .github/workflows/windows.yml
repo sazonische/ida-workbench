@@ -30,8 +30,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      # On a tag, the tag *is* the version: it names the release, so the build reports it
-      # (-DIDA_WORKBENCH_VERSION) and the artifact is named after it. Push the tag;
+      # On a tag, the tag *is* the version: it names the release and is stamped into the
+      # binary (-DIDA_WORKBENCH_VERSION and Windows VERSIONINFO). Push the tag;
       # project(VERSION) remains the default for local builds only.
       - id: version
         shell: bash
@@ -164,7 +164,7 @@ jobs:
       # they are never refreshed and can silently outlive the exe that runs them.
       - name: Package
         run: |
-          $exe = "ida-workbench-${{ needs.meta.outputs.version }}-windows-x64.exe"
+          $exe = "ida-workbench.exe"
           Copy-Item build-static/Release/ida-workbench.exe $exe
           $version = (Get-Item $exe).VersionInfo
           if ($version.FileVersion -ne "${{ needs.meta.outputs.version }}" -or $version.ProductVersion -ne "${{ needs.meta.outputs.version }}") {
@@ -193,12 +193,12 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ida-workbench-${{ needs.meta.outputs.version }}-windows-x64.exe
+          subject-path: ida-workbench.exe
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ida-workbench-${{ needs.meta.outputs.version }}-windows-x64
-          path: ida-workbench-${{ needs.meta.outputs.version }}-windows-x64.exe
+          name: ida-workbench
+          path: ida-workbench.exe
           if-no-files-found: error
 
       # vcpkg reports only "BUILD_FAILED" and points at logs inside its buildtrees, which
@@ -232,7 +232,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ida-workbench-${{ needs.meta.outputs.version }}-windows-x64
+          name: ida-workbench
           path: artifacts
       - name: Upload and publish release
         shell: bash
@@ -240,10 +240,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_COMMIT: ${{ github.sha }}
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          asset="ida-workbench-$VERSION-windows-x64.exe"
+          asset="ida-workbench.exe"
           file="artifacts/$asset"
           if [ ! -s "$file" ]; then
             echo "::error::missing or empty release asset: $file"

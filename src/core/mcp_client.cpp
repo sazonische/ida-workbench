@@ -30,18 +30,57 @@ QJsonObject McpClient::ClientConfiguration(const QString& executable, const QStr
 	return {{"command", executable}, {"args", QJsonArray::fromStringList(ServerArguments(agent))}, {"env", QJsonObject{{"IDADIR", QDir::toNativeSeparators(idaDirectory)}}}};
 }
 
-QString McpClient::ClaudeConfiguration(const QString& executable, const QString& idaDirectory) {
-	const QJsonObject servers{{SERVER_NAME, ClientConfiguration(executable, idaDirectory, "claude-code")}};
+QString McpClient::AntigravityConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl) {
+	QJsonObject servers{{SERVER_NAME, ClientConfiguration(executable, idaDirectory, "antigravity")}};
+	if (!workbenchUrl.trimmed().isEmpty()) {
+		servers["ida-workbench"] = QJsonObject{{"url", workbenchUrl.trimmed()}};
+	}
 	return QString::fromUtf8(QJsonDocument(QJsonObject{{"mcpServers", servers}}).toJson(QJsonDocument::Indented));
 }
 
-QString McpClient::CodexConfiguration(const QString& executable, const QString& idaDirectory) {
+QString McpClient::ClaudeConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl) {
+	QJsonObject servers{{SERVER_NAME, ClientConfiguration(executable, idaDirectory, "claude-code")}};
+	if (!workbenchUrl.trimmed().isEmpty()) {
+		servers["ida-workbench"] = QJsonObject{
+			{"type", "http"},
+			{"url", workbenchUrl.trimmed()},
+		};
+	}
+	return QString::fromUtf8(QJsonDocument(QJsonObject{{"mcpServers", servers}}).toJson(QJsonDocument::Indented));
+}
+
+QString McpClient::CodexConfiguration(const QString& executable, const QString& idaDirectory, const QString& workbenchUrl) {
 	auto quote = [](const QString& text) {
 		const QByteArray json = QJsonDocument(QJsonArray{text}).toJson(QJsonDocument::Compact);
 		return QString::fromUtf8(json.mid(1, json.size() - 2));
 	};
 	const QString table = QString("mcp_servers.") + SERVER_NAME;
-	return "[" + table + "]\ncommand = " + quote(executable) + "\nargs = " + QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(ServerArguments("codex"))).toJson(QJsonDocument::Compact)) + "\n\n[" + table + ".env]\nIDADIR = " + quote(QDir::toNativeSeparators(idaDirectory)) + "\n";
+	QString out = "[" + table + "]\ncommand = " + quote(executable) + "\nargs = " + QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(ServerArguments("codex"))).toJson(QJsonDocument::Compact)) + "\n\n[" + table + ".env]\nIDADIR = " + quote(QDir::toNativeSeparators(idaDirectory)) + "\n";
+	if (!workbenchUrl.trimmed().isEmpty()) {
+		out += "\n[mcp_servers.ida-workbench]\nurl = " + quote(workbenchUrl.trimmed()) + "\n";
+	}
+	return out;
+}
+
+QString McpClient::AgentInstructions() {
+	return QStringLiteral(
+		"## IDA Pro & IDA Workbench\n\n"
+		"Two MCP servers work together for reverse engineering:\n"
+		"- `ida-workbench`: catalog of configured workspaces, pre-analyzed `.i64` databases, "
+		"revision history, revision diffs, snapshots, and labels.\n"
+		"- `ida94`: official Hex-Rays IDA Pro MCP server (decompilation, disassembly, xrefs, "
+		"types, IDAPython).\n\n"
+		"Rules:\n"
+		"1. Always query `ida-workbench` first (`find_library`, `list_workspaces`, `list_libraries`, "
+		"`list_revisions`, `diff_revisions`) to locate binaries and `.i64` databases.\n"
+		"2. Never open binaries directly from a workspace's original source directory with `ida94` "
+		"when a Workbench-managed copy exists; always pass the exact `database_path` returned by "
+		"`ida-workbench` to `ida94.open_database`.\n"
+		"3. When comparing builds or revisions, call `diff_revisions` first to identify changed modules, "
+		"then open both revisions' `.i64` paths side-by-side in `ida94`.\n"
+		"4. Use `snapshot_update` to capture updated binaries from a workspace's source directory, "
+		"`analyze_library` to build a missing `.i64` (including on older revisions), and "
+		"`label_revision` to tag important builds.\n");
 }
 
 void McpClient::Configure(const QString& executable, const QString& idaDirectory) {

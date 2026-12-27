@@ -49,10 +49,13 @@ signals:
 	void RequestAnalyze(const QVector<Target>& targets, bool force);
 	void RequestStopOperations(const QVector<Target>& targets);
 	void RequestReplace(const QVector<Target>& targets);
+	void RequestSnapshotWorkspace(const QString& tag, const QString& label, bool analyzeChanged);
+	void RequestLabelRevision(const QString& tag, const QString& revision, const QString& label, const QString& notes);
 	void RequestDepotUpdate(const QStringList& tags, const QString& manifest, const QString& username, const QString& password, const QString& authCode, bool rememberSession);
 	void RequestSaveConfig(const ConfigView& v);
 	void RequestImportConfig(const QString& sourcePath);
 	void RequestStoredVersion(const QString& tag, const QString& version);
+	void RequestSetWorkbenchMcpEnabled(bool enabled);
 	void RequestUpdateCheck();
 
 private slots:
@@ -65,6 +68,7 @@ private slots:
 	void OnWorkspaceOperationChanged(const QString& tag, const QString& operation, bool active);
 	void OnConfigLoaded(const ConfigView& v);
 	void OnReadiness(const Readiness& r);
+	void OnWorkbenchMcpState(bool enabled, bool running, int port, const QString& error);
 	void OnUpdateAvailable(const QString& version, const QString& releaseUrl);
 	void DoStart();
 	void DoOpenIda();
@@ -81,6 +85,8 @@ private slots:
 	void SetView(int mode); // 0 = flat list, 1 = tabs by tag
 	void ApplyFilter();
 	void UpdateVersionSelector();
+	void UpdateCompareColumn();
+	void EditRevisionLabel();
 	void UpdateSegmented(int active); // 0=list, 1=tabs, 2=settings
 	void ExitFromTray();
 
@@ -167,7 +173,12 @@ private:
 	QPushButton* _refreshBtn = nullptr; // icon-only utilities (tooltips carry the names)
 	QPushButton* _addBinBtn = nullptr;
 	QPushButton* _deleteBtn = nullptr;
-	QPushButton* _mcpBtn = nullptr; // "MCP data" — connection info, right-aligned like a Connect button
+	QPushButton* _workbenchMcpBtn = nullptr; // one-click ON/OFF toggle for built-in HTTP MCP server
+	QPushButton* _mcpBtn = nullptr;			 // "Connect" — agent configuration dialog
+	bool _workbenchMcpEnabled = true;
+	bool _workbenchMcpRunning = false;
+	int _workbenchMcpPort = 17337;
+	QString _workbenchMcpError;
 
 	QLabel* _chipPython = nullptr; // readiness indicators (text)
 	QLabel* _chipIda = nullptr;
@@ -188,7 +199,11 @@ private:
 	QWidget* _tabsRow = nullptr;
 	QComboBox* _versionCombo = nullptr;
 	QGroupBox* _versionField = nullptr;
+	QComboBox* _compareCombo = nullptr;
+	QGroupBox* _compareField = nullptr;
+	QPushButton* _labelRevBtn = nullptr;
 	QHash<QString, QString> _versionByTag;
+	QHash<QString, QString> _compareByTag;
 	int _view = 1; // 0 = list, 1 = tabs (HTML reference default)
 
 	QStackedWidget* _stack = nullptr; // main page vs settings page

@@ -226,7 +226,7 @@ QLabel { background: transparent; }
     font-family: 'Roboto Mono', Consolas, monospace; font-size: 11px;
 }
 #mcpCode {
-    background: %surfaceContainerLow%; border: none; border-radius: 12px; padding: 12px;
+    background: %surfaceContainerLow%; border: none; border-radius: 0; padding: 14px;
     font-family: 'Roboto Mono', Consolas, monospace; font-size: 12px; color: %onSurface%;
     selection-background-color: %primary%; selection-color: %onPrimary%;
 }
@@ -236,7 +236,7 @@ QTabWidget::pane { border: 1px solid %outlineVariant%; border-radius: 12px; top:
  * colour; leaving `color` out of the QSS lets that palette value win. */
 QTabBar::tab {
     background: transparent;
-    padding: 7px 18px; border: 1px solid %outline%; margin: 2px 4px 2px 0;
+    padding: 7px 18px; border: 1px solid %outline%; margin: 2px 6px 2px 0;
     border-radius: 17px; min-height: 18px; min-width: 72px; font-weight: 500;
 }
 QTabBar::tab:selected { background: %secondaryContainer%; border-color: %secondaryContainer%; font-weight: 500; }

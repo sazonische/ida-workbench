@@ -46,12 +46,12 @@ If it reports a Python problem, run `uvx ida-hcli ida python doctor` and see the
 
 ### 3. Run Workbench
 
-Download `ida-workbench-<version>-windows-x64.exe` from [Releases](https://github.com/sazonische/ida-workbench/releases) and run it from any folder. It is a single file.
+Download `ida-workbench.exe` from [Releases](https://github.com/sazonische/ida-workbench/releases) and run it from any folder. It is a single file.
 
 The exe is not code-signed, so Windows shows *"Windows protected your PC"* on the first launch: click **More info → Run anyway**, or run `Unblock-File` on the download first. To check that the file was built by this repository's workflow:
 
 ```powershell
-gh attestation verify .\ida-workbench-<version>-windows-x64.exe --repo sazonische/ida-workbench
+gh attestation verify .\ida-workbench.exe --repo sazonische/ida-workbench
 ```
 
 Workbench finds IDA and uvx on its own. If it doesn't, open **Settings**, select `ida.exe` and `idat.exe` from the same IDA installation and `uvx.exe` under **Official Hex-Rays MCP** (`Get-Command uvx` shows where it is), and save. If you installed uv while Workbench was running, exit it from the tray and start it again.
@@ -60,7 +60,31 @@ On startup Workbench checks GitHub for a newer release and offers to open its pa
 
 ### 4. Connect your agent
 
-Open **Connect**. The first two tabs are configurations for Codex and Claude Code with your uvx and IDA paths filled in. Copy one, merge it into the agent's configuration without removing other servers, and restart the agent. This is needed only once: adding libraries or switching revisions does not change it.
+Open **Connect**. It generates ready-to-paste configurations for **Antigravity**, **Codex** and **Claude Code** containing two MCP servers that work together:
+
+- **`ida-workbench`** (built-in Streamable HTTP server at `http://127.0.0.1:17337/mcp`, enabled by default and toggleable via **MCP · ON / OFF** in the toolbar or in Settings): exposes your workspaces, managed `.i64` paths, revision history, revision diffs, labels, snapshots and background analysis directly from the running Workbench.
+- **`ida94`** (official Hex-Rays `ida-mcp`): opens those databases in IDA Pro for decompilation, disassembly, xrefs and IDAPython.
+
+Merge the configuration once and restart your agent — adding libraries, taking new snapshots, moving `ida-workbench.exe` or switching revisions never requires editing the agent configuration or pasting paths again.
+
+**Antigravity**: `%USERPROFILE%\.gemini\config\mcp_config.json` (also reachable via **Plugins → Installed → MCP Servers → Copy Config File Path**, or `/mcp` in CLI)
+
+```json
+{
+  "mcpServers": {
+    "ida94": {
+      "command": "C:/Users/you/.local/bin/uvx.exe",
+      "args": ["--exclude-newer=1s", "ida-mcp", "stdio", "--agent=antigravity"],
+      "env": {
+        "IDADIR": "C:\\Program Files\\IDA Professional 9.4"
+      }
+    },
+    "ida-workbench": {
+      "url": "http://127.0.0.1:17337/mcp"
+    }
+  }
+}
+```
 
 **Codex**: `%USERPROFILE%\.codex\config.toml`
 
@@ -71,6 +95,9 @@ args = ["--exclude-newer=1s", "ida-mcp", "stdio", "--agent=codex"]
 
 [mcp_servers.ida94.env]
 IDADIR = "C:\\Program Files\\IDA Professional 9.4"
+
+[mcp_servers.ida-workbench]
+url = "http://127.0.0.1:17337/mcp"
 ```
 
 Check it with `codex mcp list`, or `/mcp` inside a session. See the [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
@@ -86,23 +113,25 @@ Check it with `codex mcp list`, or `/mcp` inside a session. See the [Codex MCP d
       "env": {
         "IDADIR": "C:\\Program Files\\IDA Professional 9.4"
       }
+    },
+    "ida-workbench": {
+      "type": "http",
+      "url": "http://127.0.0.1:17337/mcp"
     }
   }
 }
 ```
 
-Approve the server when Claude Code asks, and check it with `/mcp`. Other configuration scopes are in the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+Approve the servers when Claude Code asks, and check them with `/mcp`. Other configuration scopes are in the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
 
-Other MCP clients take the same command, arguments and `IDADIR`.
+Optionally paste the last tab (**Agent rules · AGENTS.md / GEMINI.md / CLAUDE.md**) once into your global or project agent instructions so your agent always queries `ida-workbench` before calling `ida94.open_database`.
 
-### 5. Open a library
+### 5. Open, snapshot and compare libraries
 
 1. In **Settings**, add a single binary, or a folder or Steam workspace (see [Libraries and versions](#libraries-and-versions)).
 2. In the main table, check the rows you need and pick a revision or manifest.
-3. Press **Analyze** to build the databases in advance, or **Open MCP** to open them in the background. An existing `.i64` is used as is; otherwise IDA imports the binary.
-4. Copy the last tab of **Connect**, **Selected libraries**, and paste it into the agent. It lists the exact paths, tags and revisions; with nothing checked it covers all visible rows.
-
-The agent knows only what you paste; it does not see Workbench's table. It can open the listed paths itself, without Open MCP.
+3. Press **Analyze** to build `.i64` databases in advance (works on both `Current` and historical revisions), or **Open MCP** to open them in the background.
+4. Ask your agent directly (e.g. *"inspect `render.dll`"* or *"diff the last two revisions of `app-current`"*). It discovers managed `.i64` paths and revision diffs automatically via `ida-workbench` and opens them in `ida94`. To grab a path manually, right-click any row → **Copy database path**.
 
 ## How it works
 
@@ -120,17 +149,17 @@ Each agent starts its own Hex-Rays server from the configuration, and Workbench 
 
 Analyze and Replace refuse a database that is open or being analyzed.
 
-The **Session** column shows **ATTACHED** when Workbench holds the database open, **SHARED** when it is open only in another agent or IDA window, and **closed** otherwise. Release never kills IDA.
+The **Session** column shows **attached** when Workbench holds the database open, **shared** when it is open only in another agent or IDA window, and **closed** otherwise. If a database is **attached** (Workbench's own headless lease), **Replace**, **Analyze** and **Open IDA** automatically save and release Workbench's lease first; if another client or IDA window still holds it, Workbench reports that and leaves the files untouched. Release never kills IDA.
 
 Closing the window hides Workbench in the tray. **Exit** in the tray menu closes its server and cancels its analyses.
 
 ## Libraries and versions
 
 - **Single library:** any file, used where it is.
-- **Folder workspace:** a Source folder, an Output folder and a list of files relative to them. **Sync** shows when the source copy differs. **Replace** moves the old binary and database to `<output>/revisions/<timestamp>/` and copies the new binary, together with the source's database if it has one.
-- **Steam workspace:** one depot of any Steam app, with each build in its own folder; see [Steam depots](#steam-depots).
+- **Folder workspace:** a Source folder, an Output folder and a list of files relative to them. **Sync** shows when the source copy differs. **Replace** creates a complete snapshot in `<output>/revisions/<timestamp>/` (unchanged sibling binaries are hardlinked on NTFS so they take no extra disk space, and `revision.json` records hashes, PE metadata and custom labels) and copies the new binary, together with the source's database if it has one.
+- **Steam workspace:** one depot of any Steam app, with each build in its own `<ManifestID>` folder (unchanged binaries hardlinked from the previous manifest) and `revision.json` metadata inside each manifest directory; see [Steam depots](#steam-depots).
 
-Pick a revision or manifest to work with an older build. Older builds are read-only: Analyze and Replace are disabled for them, but they can be opened and exported next to the current one.
+Pick any revision or manifest to inspect, label, compare (via the **Compare** selector next to **Revision**) or **Analyze** older builds alongside `Current`. Historical revisions cannot be overwritten with **Replace** or **Depot update**.
 
 ## Steam depots
 
